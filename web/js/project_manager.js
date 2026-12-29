@@ -7,12 +7,13 @@ const API_BASE = "/project_manager";
 const AUTOSAVE_DELAY_MS = 500;
 const EXECUTED_REFRESH_DELAY_MS = 450;
 const NODE_WIDGET_START_Y = 12;
-const NODE_WIDGET_MARGIN = 24;
+const NODE_WIDGET_MARGIN = 19;
+const NODE_CANVAS_BASE_MARGIN = 15;
 const NODE_SLOT_OFFSET_X = 7;
 const POSITIVE_PROMPT_MIN_HEIGHT = 136;
 const NEGATIVE_PROMPT_MIN_HEIGHT = 68;
 
-const HIDDEN_BY_DEFAULT_OUTPUT_NAMES = new Set(["说明信息", "输出目录"]);
+const HIDDEN_BY_DEFAULT_OUTPUT_NAMES = new Set(["说明信息"]);
 const HIDDEN_SLOT_OFFSCREEN_POS = [-99999, -99999];
 const SLOT_TO_WIDGET_NAME = {
   项目名: "项目名",
@@ -1486,12 +1487,13 @@ async function openManagerModal(node = null) {
     },
   });
 
+  const openedAt = Date.now();
   const overlay = el(
     "div",
     {
       className: "pm-overlay",
       onClick: (e) => {
-        if (e.target === overlay) close();
+        if (e.target === overlay && Date.now() - openedAt >= 250) close();
       },
     },
     [
@@ -1606,26 +1608,35 @@ export function applyWidgetSideMargin(widget, margin = NODE_WIDGET_MARGIN) {
     } else {
       widget.options = { margin };
     }
+    return;
   }
 
-  const marginDesc = Object.getOwnPropertyDescriptor(widget, "margin");
-  if (!("margin" in widget) || (marginDesc && marginDesc.writable)) {
-    widget.margin = margin;
-  }
+  const extra = Math.max(0, margin - NODE_CANVAS_BASE_MARGIN);
+  if (extra <= 0) return;
 
   if (typeof widget.drawWidget === "function") {
     const origDrawWidget = widget.drawWidget;
     widget.drawWidget = function (ctx, options) {
-      const nextOptions = options ? { ...options, margin } : { margin };
-      return origDrawWidget.call(this, ctx, nextOptions);
-    };
-  } else if (!isDomWidget && typeof widget.draw === "function") {
-    const origDraw = widget.draw;
-    const extra = Math.max(0, margin - 15);
-    widget.draw = function (ctx, node, widgetWidth, y, H) {
-      if (extra <= 0) {
-        return origDraw.call(this, ctx, node, widgetWidth, y, H);
+      if (!options) {
+        return origDrawWidget.call(this, ctx, options);
       }
+      ctx.save();
+      ctx.translate(extra, 0);
+      try {
+        const baseWidth = Number(options.width) || 300;
+        const nextOptions = {
+          ...options,
+          width: Math.max(40, baseWidth - extra * 2),
+          margin: NODE_CANVAS_BASE_MARGIN,
+        };
+        return origDrawWidget.call(this, ctx, nextOptions);
+      } finally {
+        ctx.restore();
+      }
+    };
+  } else if (typeof widget.draw === "function") {
+    const origDraw = widget.draw;
+    widget.draw = function (ctx, node, widgetWidth, y, H) {
       ctx.save();
       ctx.translate(extra, 0);
       try {
@@ -1639,11 +1650,10 @@ export function applyWidgetSideMargin(widget, margin = NODE_WIDGET_MARGIN) {
 
 export function computePromptWidgetHeights(node) {
   const fixedRowsHeight = NODE_WIDGET_START_Y + 24 + 24 + 24 + 16; // 项目名 + 说明信息 + 拦截存储目录 + 边距
-  const extraOutputHeight = node?.properties?.showExtraOutputs ? 26 : 0;
   const nodeHeight = Number(node?.size?.[1]) || 320;
   const available = Math.max(
     POSITIVE_PROMPT_MIN_HEIGHT + NEGATIVE_PROMPT_MIN_HEIGHT,
-    nodeHeight - fixedRowsHeight - extraOutputHeight - 8
+    nodeHeight - fixedRowsHeight - 8
   );
   const positiveHeight = Math.max(
     POSITIVE_PROMPT_MIN_HEIGHT,
@@ -1702,20 +1712,18 @@ export function configureNodeWidgetInteractions(node, openModalFn = openManagerM
       const now = Date.now();
       if (now - lastTriggerTs < 250) return;
       lastTriggerTs = now;
-      openModalFn(node);
+      if (typeof setTimeout === "function") {
+        setTimeout(() => openModalFn(node), 0);
+      } else {
+        openModalFn(node);
+      }
     };
+    nameWidget.__pmTriggerOpen = triggerOpen;
     nameWidget.onClick = () => {
       triggerOpen();
     };
-    nameWidget.mouse = function (event) {
-      if (
-        !event ||
-        event.type === "pointerdown" ||
-        event.type === "mousedown" ||
-        event.type === "click"
-      ) {
-        triggerOpen();
-      }
+    nameWidget.onPointerDown = () => {
+      triggerOpen();
       return true;
     };
   }
@@ -1724,12 +1732,81 @@ export function configureNodeWidgetInteractions(node, openModalFn = openManagerM
   if (descWidget && !descWidget.__pmReadonlyBound) {
     descWidget.__pmReadonlyBound = true;
     descWidget.onClick = () => {};
-    descWidget.mouse = () => true;
+    descWidget.onPointerDown = () => true;
     if (descWidget.inputEl) {
       descWidget.inputEl.readOnly = true;
       descWidget.inputEl.disabled = true;
     }
   }
+
+  const interceptWidget = getWidget(node, "拦截存储目录");
+  if (interceptWidget && !interceptWidget.__pmToggleGuardBound) {
+    interceptWidget.__pmToggleGuardBound = true;
+    interceptWidget.__pmLastManualToggleTs = 0;
+    if (typeof interceptWidget.onClick === "function") {
+      const origOnClick = interceptWidget.onClick;
+      interceptWidget.onClick = function () {
+        if (Date.now() - (interceptWidget.__pmLastManualToggleTs || 0) < 250) {
+          return;
+        }
+        return origOnClick.apply(this, arguments);
+      };
+    }
+  }
+}
+
+export function handleNodeMouseDown(node, event, localPos, openModalFn = openManagerModal) {
+  if (!node || node.flags?.collapsed || !Array.isArray(localPos)) {
+    return false;
+  }
+  // Only intercept primary (left) button clicks; allow right-click context menu.
+  if (event && typeof event.button === "number" && event.button !== 0) {
+    return false;
+  }
+
+  const [localX, localY] = localPos;
+  const nodeWidth = node.size?.[0] || 340;
+  const minX = Math.max(0, NODE_WIDGET_MARGIN - 6);
+  const maxX = Math.max(minX + 20, nodeWidth - NODE_WIDGET_MARGIN + 4);
+  if (localX < minX || localX > maxX) {
+    return false;
+  }
+
+  const { rects } = computeWidgetRects(node);
+  const hitWidgetRect = (widgetName) => {
+    const rect = rects.get(widgetName);
+    if (!rect) return false;
+    return localY >= rect.top - 3 && localY <= rect.bottom + 3;
+  };
+
+  if (hitWidgetRect("项目名")) {
+    const nameWidget = getWidget(node, "项目名");
+    if (typeof nameWidget?.__pmTriggerOpen === "function") {
+      nameWidget.__pmTriggerOpen();
+    } else {
+      openModalFn(node);
+    }
+    return true;
+  }
+
+  if (hitWidgetRect("说明信息")) {
+    return true;
+  }
+
+  if (hitWidgetRect("拦截存储目录")) {
+    const interceptWidget = getWidget(node, "拦截存储目录");
+    if (interceptWidget) {
+      interceptWidget.__pmLastManualToggleTs = Date.now();
+      const nextVal = !Boolean(interceptWidget.value);
+      state.activeNode = node;
+      state.interceptSaveDir = nextVal;
+      setWidgetValue(node, "拦截存储目录", nextVal);
+      node.setDirtyCanvas?.(true, true);
+      return true;
+    }
+  }
+
+  return false;
 }
 
 function bindNodeWidgetSync(node) {
@@ -1809,19 +1886,25 @@ function computeWidgetRects(node) {
 
   for (let i = 0; i < widgets.length; i += 1) {
     const w = widgets[i];
-    const hasMeasuredY = typeof w.last_y === "number" && Number.isFinite(w.last_y);
-    const top = hasMeasuredY ? w.last_y : cursorY;
+    const measuredY =
+      typeof w.y === "number" && Number.isFinite(w.y)
+        ? w.y
+        : typeof w.last_y === "number" && Number.isFinite(w.last_y)
+          ? w.last_y
+          : null;
+    const hasMeasuredY = measuredY !== null;
+    const top = hasMeasuredY ? measuredY : cursorY;
 
     let height = 20;
     const next = widgets[i + 1];
-    if (
-      hasMeasuredY &&
-      next &&
-      typeof next.last_y === "number" &&
-      Number.isFinite(next.last_y) &&
-      next.last_y > top
-    ) {
-      height = Math.max(20, next.last_y - top - 4);
+    const nextMeasuredY =
+      next && typeof next.y === "number" && Number.isFinite(next.y)
+        ? next.y
+        : next && typeof next.last_y === "number" && Number.isFinite(next.last_y)
+          ? next.last_y
+          : null;
+    if (hasMeasuredY && nextMeasuredY !== null && nextMeasuredY > top) {
+      height = Math.max(20, nextMeasuredY - top - 4);
     } else if (typeof w.computedHeight === "number" && w.computedHeight > 0) {
       height = w.computedHeight;
     } else if (typeof w.computeSize === "function") {
@@ -1947,6 +2030,25 @@ export function applyExtraOutputsVisibility(node, show) {
   syncOutputSlotPositions(node);
 }
 
+function withVisibleOutputs(node, fn) {
+  if (
+    node?.comfyClass === NODE_TYPE &&
+    !node.flags?.collapsed &&
+    Array.isArray(node.outputs) &&
+    !node.properties?.showExtraOutputs
+  ) {
+    syncOutputSlotPositions(node);
+    const origOutputs = node.outputs;
+    node.outputs = origOutputs.filter((_slot, idx) => !isOutputSlotHidden(node, idx));
+    try {
+      return fn();
+    } finally {
+      node.outputs = origOutputs;
+    }
+  }
+  return fn();
+}
+
 export function installCanvasSlotVisibilityPatch(canvasClass = null) {
   const CanvasCtor = canvasClass || globalThis.LGraphCanvas || app.canvas?.constructor;
   if (!CanvasCtor?.prototype || CanvasCtor.prototype.__pmSlotVisibilityPatched) {
@@ -1957,25 +2059,7 @@ export function installCanvasSlotVisibilityPatch(canvasClass = null) {
   if (typeof CanvasCtor.prototype.drawNode === "function") {
     const origDrawNode = CanvasCtor.prototype.drawNode;
     CanvasCtor.prototype.drawNode = function (node, ctx) {
-      if (
-        node?.comfyClass === NODE_TYPE &&
-        !node.flags?.collapsed &&
-        Array.isArray(node.outputs) &&
-        !node.properties?.showExtraOutputs
-      ) {
-        syncOutputSlotPositions(node);
-        const origOutputs = node.outputs;
-        const visibleOutputs = origOutputs.filter(
-          (_slot, idx) => !isOutputSlotHidden(node, idx)
-        );
-        node.outputs = visibleOutputs;
-        try {
-          return origDrawNode.apply(this, arguments);
-        } finally {
-          node.outputs = origOutputs;
-        }
-      }
-      return origDrawNode.apply(this, arguments);
+      return withVisibleOutputs(node, () => origDrawNode.apply(this, arguments));
     };
   }
 
@@ -1991,15 +2075,6 @@ export function installCanvasSlotVisibilityPatch(canvasClass = null) {
   }
 }
 
-function ensureExtraOutputSpace(node) {
-  if (!node?.properties?.showExtraOutputs || node.flags?.collapsed) return;
-  const { lastBottom } = computeWidgetRects(node);
-  const minHeight = lastBottom + 26;
-  if (Array.isArray(node.size) && node.size[1] < minHeight) {
-    node.size[1] = minHeight;
-  }
-}
-
 app.registerExtension({
   name: EXTENSION_NAME,
   async setup() {
@@ -2011,6 +2086,13 @@ app.registerExtension({
   },
   async beforeRegisterNodeDef(nodeType, nodeData) {
     if (nodeData.name !== NODE_TYPE) return;
+
+    const origDrawSlots = nodeType.prototype.drawSlots;
+    if (typeof origDrawSlots === "function") {
+      nodeType.prototype.drawSlots = function () {
+        return withVisibleOutputs(this, () => origDrawSlots.apply(this, arguments));
+      };
+    }
 
     const origOnNodeCreated = nodeType.prototype.onNodeCreated;
     nodeType.prototype.onNodeCreated = function () {
@@ -2044,7 +2126,6 @@ app.registerExtension({
         Boolean(this.properties.showExtraOutputs) || hasExtraOutputLinks(this);
       bindNodeWidgetSync(this);
       applyExtraOutputsVisibility(this, shouldShow);
-      ensureExtraOutputSpace(this);
       syncOutputSlotPositions(this);
       syncNodeFromServerIfBound(this);
       return result;
@@ -2103,8 +2184,17 @@ app.registerExtension({
       return this.getConnectionPos(false, slotNumber, out);
     };
 
+    const origOnMouseDown = nodeType.prototype.onMouseDown;
+    nodeType.prototype.onMouseDown = function (event, localPos, canvas) {
+      if (handleNodeMouseDown(this, event, localPos)) {
+        return true;
+      }
+      return origOnMouseDown?.apply(this, arguments);
+    };
+
     const origOnDrawForeground = nodeType.prototype.onDrawForeground;
     nodeType.prototype.onDrawForeground = function (ctx) {
+      installCanvasSlotVisibilityPatch();
       const result = origOnDrawForeground?.apply(this, arguments);
       const changed = syncOutputSlotPositions(this);
       if (changed) {
@@ -2116,7 +2206,6 @@ app.registerExtension({
     const origOnResize = nodeType.prototype.onResize;
     nodeType.prototype.onResize = function (size) {
       const result = origOnResize?.apply(this, arguments);
-      ensureExtraOutputSpace(this);
       syncOutputSlotPositions(this);
       return result;
     };
@@ -2134,10 +2223,6 @@ app.registerExtension({
         NEGATIVE_PROMPT_MIN_HEIGHT +
         8;
       size[1] = Math.max(size[1], minPromptNodeHeight);
-      if (this.properties?.showExtraOutputs) {
-        const { lastBottom } = computeWidgetRects(this);
-        size[1] = Math.max(size[1], lastBottom + 26, minPromptNodeHeight + 26);
-      }
       return size;
     };
 
@@ -2166,13 +2251,10 @@ app.registerExtension({
           },
           {
             content: isShown
-              ? "隐藏「说明信息 / 输出目录」连接点"
-              : "显示「说明信息 / 输出目录」连接点",
+              ? "隐藏「说明信息」连接点"
+              : "显示「说明信息」连接点",
             callback: () => {
               applyExtraOutputsVisibility(this, !isShown);
-              if (!isShown) {
-                ensureExtraOutputSpace(this);
-              }
               this.setDirtyCanvas?.(true, true);
             },
           }

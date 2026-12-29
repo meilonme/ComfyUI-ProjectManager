@@ -360,7 +360,11 @@ class TestProjectManagerCore(unittest.TestCase):
         self.assertFalse(required["说明信息"][1]["multiline"])
         self.assertEqual(
             nodes_mod.ProjectManagerNode.RETURN_NAMES,
-            ("项目名", "说明信息", "正面提示词", "负面提示词", "输出目录"),
+            ("项目名", "说明信息", "正面提示词", "负面提示词"),
+        )
+        self.assertEqual(
+            nodes_mod.ProjectManagerNode.RETURN_TYPES,
+            ("STRING", "STRING", "STRING", "STRING"),
         )
 
         self.manager.create_project("节点项目", description="测试节点输出")
@@ -387,11 +391,7 @@ class TestProjectManagerCore(unittest.TestCase):
                 负面提示词="stale",
                 拦截存储目录=True,
             )
-        self.assertEqual(out[0], "节点项目")
-        self.assertEqual(out[1], "测试节点输出")
-        self.assertEqual(out[2], "updated prompt")
-        self.assertEqual(out[3], "neg prompt")
-        self.assertEqual(Path(out[4]), self.out_dir.resolve() / "节点项目")
+        self.assertEqual(out, ("节点项目", "测试节点输出", "updated prompt", "neg prompt"))
 
 
 class _MockResponse:

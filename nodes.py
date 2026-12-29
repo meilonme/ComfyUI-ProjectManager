@@ -26,8 +26,8 @@ class ProjectManagerNode:
 
     CATEGORY = "项目管理"
     FUNCTION = "execute"
-    RETURN_TYPES = ("STRING", "STRING", "STRING", "STRING", "STRING")
-    RETURN_NAMES = ("项目名", "说明信息", "正面提示词", "负面提示词", "输出目录")
+    RETURN_TYPES = ("STRING", "STRING", "STRING", "STRING")
+    RETURN_NAMES = ("项目名", "说明信息", "正面提示词", "负面提示词")
     OUTPUT_NODE = False
 
     @classmethod
@@ -73,12 +73,11 @@ class ProjectManagerNode:
         正面提示词: str = "",
         负面提示词: str = "",
         拦截存储目录: bool = True,
-    ) -> tuple[str, str, str, str, str]:
+    ) -> tuple[str, str, str, str]:
         name = (项目名 or "").strip()
         description = 说明信息 or ""
         positive = 正面提示词 or ""
         negative = 负面提示词 or ""
-        output_dir = str(get_comfy_output_dir())
 
         if name:
             manager = ProjectManager(get_comfy_output_dir())
@@ -88,11 +87,10 @@ class ProjectManagerNode:
                 description = data["description"]
                 positive = data["positive_prompt"]
                 negative = data["negative_prompt"]
-                output_dir = data["output_dir"]
             except ProjectManagerError:
-                output_dir = str(get_comfy_output_dir() / name)
+                pass
 
-        return (name, description, positive, negative, output_dir)
+        return (name, description, positive, negative)
 
 
 NODE_CLASS_MAPPINGS = {
