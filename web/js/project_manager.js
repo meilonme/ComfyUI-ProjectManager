@@ -6,6 +6,25 @@ const NODE_TYPE = "ProjectManagerNode";
 const API_BASE = "/project_manager";
 const AUTOSAVE_DELAY_MS = 500;
 const EXECUTED_REFRESH_DELAY_MS = 450;
+const NODE_WIDGET_START_Y = 10;
+const NODE_SLOT_OFFSET_X = 7;
+
+const BASE_OUTPUT_COUNT = 3; // 项目名(0), 正面提示词(1), 负面提示词(2)
+const EXTRA_OUTPUT_DEFS = [
+  { name: "说明信息", type: "STRING" },
+  { name: "输出目录", type: "STRING" },
+];
+const SLOT_TO_WIDGET_NAME = {
+  项目名: "项目名",
+  正面提示词: "正面提示词",
+  负面提示词: "负面提示词",
+  说明信息: "说明信息",
+};
+const MULTILINE_WIDGET_META = {
+  正面提示词: { placeholder: "正面提示词...", title: "正面提示词" },
+  负面提示词: { placeholder: "负面提示词...", title: "负面提示词" },
+  说明信息: { placeholder: "项目说明信息...", title: "说明信息" },
+};
 
 const INVALID_NAME_RE = /[<>:"/\\|?*\x00-\x1f]/;
 const WINDOWS_RESERVED_NAMES = new Set([
@@ -1466,6 +1485,168 @@ function bindNodeWidgetSync(node) {
       return origCb?.apply(this, arguments);
     };
   }
+
+  for (const [widgetName, meta] of Object.entries(MULTILINE_WIDGET_META)) {
+    const widget = getWidget(node, widgetName);
+    if (widget?.inputEl) {
+      if (!widget.inputEl.placeholder) {
+        widget.inputEl.placeholder = meta.placeholder;
+      }
+      widget.inputEl.title = meta.title;
+    }
+  }
+}
+
+function getVisibleWidgets(node) {
+  return (node?.widgets || []).filter(
+    (w) => w && !w.hidden && w.type !== "converted-widget"
+  );
+}
+
+function computeWidgetRects(node) {
+  const widgets = getVisibleWidgets(node);
+  const startY =
+    typeof node?.widgets_start_y === "number" ? node.widgets_start_y : NODE_WIDGET_START_Y;
+  const nodeWidth = node?.size?.[0] || 340;
+
+  const rects = new Map();
+  let cursorY = startY;
+  let lastBottom = startY;
+
+  for (let i = 0; i < widgets.length; i += 1) {
+    const w = widgets[i];
+    const hasMeasuredY = typeof w.last_y === "number" && Number.isFinite(w.last_y);
+    const top = hasMeasuredY ? w.last_y : cursorY;
+
+    let height = 20;
+    const next = widgets[i + 1];
+    if (
+      hasMeasuredY &&
+      next &&
+      typeof next.last_y === "number" &&
+      Number.isFinite(next.last_y) &&
+      next.last_y > top
+    ) {
+      height = Math.max(20, next.last_y - top - 4);
+    } else if (typeof w.computedHeight === "number" && w.computedHeight > 0) {
+      height = w.computedHeight;
+    } else if (typeof w.computeSize === "function") {
+      const sz = w.computeSize(nodeWidth);
+      if (Array.isArray(sz) && sz[1] > 0) {
+        height = sz[1];
+      }
+    } else if (w.name === "pm_controls") {
+      height = 44;
+    } else if (w.inputEl) {
+      height = 60;
+    }
+
+    const bottom = top + height;
+    rects.set(w.name, { top, height, bottom, centerY: top + height / 2 });
+    cursorY = bottom + 4;
+    if (bottom > lastBottom) {
+      lastBottom = bottom;
+    }
+  }
+
+  return { rects, lastBottom };
+}
+
+export function computeOutputSlotLocalPos(node, slotIndex) {
+  const slot = node?.outputs?.[slotIndex];
+  if (!slot) return null;
+
+  const nodeWidth = node?.size?.[0] || 340;
+  const localX = Math.max(20, nodeWidth - NODE_SLOT_OFFSET_X);
+  const { rects, lastBottom } = computeWidgetRects(node);
+
+  const widgetName = SLOT_TO_WIDGET_NAME[slot.name];
+  if (widgetName && rects.has(widgetName)) {
+    slot.label = " ";
+    return [localX, rects.get(widgetName).centerY];
+  }
+
+  // Standalone outputs without a matching widget (e.g. 输出目录) sit cleanly at the bottom
+  slot.label = slot.name;
+  const extraOrder = Math.max(0, slotIndex - (BASE_OUTPUT_COUNT + 1));
+  return [localX, lastBottom + 14 + extraOrder * 20];
+}
+
+export function syncOutputSlotPositions(node) {
+  if (!node?.outputs) return false;
+  if (node.flags?.collapsed) {
+    let cleared = false;
+    for (const slot of node.outputs) {
+      if (slot && slot.pos !== undefined) {
+        slot.pos = undefined;
+        cleared = true;
+      }
+    }
+    return cleared;
+  }
+
+  let changed = false;
+  for (let i = 0; i < node.outputs.length; i += 1) {
+    const slot = node.outputs[i];
+    if (!slot) continue;
+    const nextPos = computeOutputSlotLocalPos(node, i);
+    if (!nextPos) continue;
+    const prev = slot.pos;
+    if (
+      !Array.isArray(prev) ||
+      Math.abs(prev[0] - nextPos[0]) > 0.5 ||
+      Math.abs(prev[1] - nextPos[1]) > 0.5
+    ) {
+      slot.pos = nextPos;
+      changed = true;
+    }
+  }
+  return changed;
+}
+
+function hasExtraOutputLinks(node) {
+  if (!Array.isArray(node?.outputs)) return false;
+  for (let i = BASE_OUTPUT_COUNT; i < node.outputs.length; i += 1) {
+    const links = node.outputs[i]?.links;
+    if (Array.isArray(links) && links.length > 0) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export function applyExtraOutputsVisibility(node, show) {
+  if (!node) return;
+  node.properties = node.properties || {};
+  const visible = Boolean(show);
+  node.properties.showExtraOutputs = visible;
+
+  if (!Array.isArray(node.outputs)) return;
+
+  if (!visible) {
+    while (node.outputs.length > BASE_OUTPUT_COUNT) {
+      node.removeOutput(node.outputs.length - 1);
+    }
+  } else {
+    for (let i = 0; i < EXTRA_OUTPUT_DEFS.length; i += 1) {
+      const targetIndex = BASE_OUTPUT_COUNT + i;
+      const def = EXTRA_OUTPUT_DEFS[i];
+      if (!node.outputs[targetIndex]) {
+        node.addOutput(def.name, def.type);
+      }
+    }
+  }
+
+  syncOutputSlotPositions(node);
+}
+
+function ensureExtraOutputSpace(node) {
+  if (!node?.properties?.showExtraOutputs || node.flags?.collapsed) return;
+  const { lastBottom } = computeWidgetRects(node);
+  const minHeight = lastBottom + 26;
+  if (Array.isArray(node.size) && node.size[1] < minHeight) {
+    node.size[1] = minHeight;
+  }
 }
 
 app.registerExtension({
@@ -1479,11 +1660,18 @@ app.registerExtension({
   async beforeRegisterNodeDef(nodeType, nodeData) {
     if (nodeData.name !== NODE_TYPE) return;
 
-    const onNodeCreated = nodeType.prototype.onNodeCreated;
+    const origOnNodeCreated = nodeType.prototype.onNodeCreated;
     nodeType.prototype.onNodeCreated = function () {
-      const result = onNodeCreated?.apply(this, arguments);
+      const result = origOnNodeCreated?.apply(this, arguments);
 
       injectStylesheet();
+      this.widgets_up = true;
+      this.widgets_start_y = NODE_WIDGET_START_Y;
+      this.properties = this.properties || {};
+      if (this.properties.showExtraOutputs === undefined) {
+        this.properties.showExtraOutputs = false;
+      }
+
       bindNodeWidgetSync(this);
 
       const bar = el("div", { className: "pm-node-bar" }, [
@@ -1512,16 +1700,118 @@ app.registerExtension({
       this.addDOMWidget("pm_controls", "pm_controls", bar, {
         serialize: false,
         hideOnZoom: false,
+        getMinHeight: () => 44,
       });
 
-      this.setSize([Math.max(this.size[0] || 300, 320), Math.max(this.size[1] || 280, 320)]);
+      applyExtraOutputsVisibility(this, Boolean(this.properties.showExtraOutputs));
+      this.setSize([Math.max(this.size[0] || 320, 340), Math.max(this.size[1] || 300, 320)]);
+      syncOutputSlotPositions(this);
       return result;
     };
 
-    const onConfigure = nodeType.prototype.onConfigure;
+    const origOnConfigure = nodeType.prototype.onConfigure;
     nodeType.prototype.onConfigure = function () {
-      const result = onConfigure?.apply(this, arguments);
+      const result = origOnConfigure?.apply(this, arguments);
+      this.widgets_up = true;
+      this.widgets_start_y = NODE_WIDGET_START_Y;
+      this.properties = this.properties || {};
+      const shouldShow =
+        Boolean(this.properties.showExtraOutputs) || hasExtraOutputLinks(this);
       bindNodeWidgetSync(this);
+      applyExtraOutputsVisibility(this, shouldShow);
+      ensureExtraOutputSpace(this);
+      syncOutputSlotPositions(this);
+      return result;
+    };
+
+    const origGetConnectionPos = nodeType.prototype.getConnectionPos;
+    nodeType.prototype.getConnectionPos = function (isInput, slotNumber, out) {
+      if (
+        !isInput &&
+        !this.flags?.collapsed &&
+        Array.isArray(this.outputs) &&
+        this.outputs[slotNumber]
+      ) {
+        const localPos = computeOutputSlotLocalPos(this, slotNumber);
+        if (localPos) {
+          this.outputs[slotNumber].pos = localPos;
+          const target = out || [0, 0];
+          target[0] = this.pos[0] + localPos[0];
+          target[1] = this.pos[1] + localPos[1];
+          return target;
+        }
+      }
+      return origGetConnectionPos?.apply(this, arguments);
+    };
+
+    const origGetOutputPos = nodeType.prototype.getOutputPos;
+    nodeType.prototype.getOutputPos = function (slotNumber, out) {
+      if (
+        !this.flags?.collapsed &&
+        Array.isArray(this.outputs) &&
+        this.outputs[slotNumber]
+      ) {
+        const localPos = computeOutputSlotLocalPos(this, slotNumber);
+        if (localPos) {
+          this.outputs[slotNumber].pos = localPos;
+          const target = out || [0, 0];
+          target[0] = this.pos[0] + localPos[0];
+          target[1] = this.pos[1] + localPos[1];
+          return target;
+        }
+      }
+      if (typeof origGetOutputPos === "function") {
+        return origGetOutputPos.apply(this, arguments);
+      }
+      return this.getConnectionPos(false, slotNumber, out);
+    };
+
+    const origOnDrawForeground = nodeType.prototype.onDrawForeground;
+    nodeType.prototype.onDrawForeground = function (ctx) {
+      const result = origOnDrawForeground?.apply(this, arguments);
+      const changed = syncOutputSlotPositions(this);
+      if (changed) {
+        this.setDirtyCanvas?.(false, true);
+      }
+      return result;
+    };
+
+    const origOnResize = nodeType.prototype.onResize;
+    nodeType.prototype.onResize = function (size) {
+      const result = origOnResize?.apply(this, arguments);
+      ensureExtraOutputSpace(this);
+      syncOutputSlotPositions(this);
+      return result;
+    };
+
+    const origComputeSize = nodeType.prototype.computeSize;
+    nodeType.prototype.computeSize = function (out) {
+      const size = origComputeSize?.apply(this, arguments) || [340, 320];
+      if (this.properties?.showExtraOutputs) {
+        const { lastBottom } = computeWidgetRects(this);
+        size[1] = Math.max(size[1], lastBottom + 26);
+      }
+      return size;
+    };
+
+    const origGetExtraMenuOptions = nodeType.prototype.getExtraMenuOptions;
+    nodeType.prototype.getExtraMenuOptions = function (canvas, options) {
+      const result = origGetExtraMenuOptions?.apply(this, arguments);
+      if (Array.isArray(options)) {
+        const isShown = Boolean(this.properties?.showExtraOutputs);
+        options.push(null, {
+          content: isShown
+            ? "隐藏「说明信息 / 输出目录」连接点"
+            : "显示「说明信息 / 输出目录」连接点",
+          callback: () => {
+            applyExtraOutputsVisibility(this, !isShown);
+            if (!isShown) {
+              ensureExtraOutputSpace(this);
+            }
+            this.setDirtyCanvas?.(true, true);
+          },
+        });
+      }
       return result;
     };
   },

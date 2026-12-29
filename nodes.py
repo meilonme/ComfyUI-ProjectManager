@@ -34,10 +34,10 @@ class ProjectManagerNode:
     def INPUT_TYPES(cls) -> dict[str, Any]:
         return {
             "required": {
-                "项目名": ("STRING", {"default": "", "multiline": False}),
-                "正面提示词": ("STRING", {"default": "", "multiline": True}),
-                "负面提示词": ("STRING", {"default": "", "multiline": True}),
-                "说明信息": ("STRING", {"default": "", "multiline": True}),
+                "项目名": ("STRING", {"default": "", "multiline": False, "placeholder": "选择或创建项目"}),
+                "正面提示词": ("STRING", {"default": "", "multiline": True, "placeholder": "正面提示词..."}),
+                "负面提示词": ("STRING", {"default": "", "multiline": True, "placeholder": "负面提示词..."}),
+                "说明信息": ("STRING", {"default": "", "multiline": True, "placeholder": "项目说明信息..."}),
                 "拦截存储目录": ("BOOLEAN", {"default": True}),
             }
         }
