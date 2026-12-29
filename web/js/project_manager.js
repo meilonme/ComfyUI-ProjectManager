@@ -6,24 +6,23 @@ const NODE_TYPE = "ProjectManagerNode";
 const API_BASE = "/project_manager";
 const AUTOSAVE_DELAY_MS = 500;
 const EXECUTED_REFRESH_DELAY_MS = 450;
-const NODE_WIDGET_START_Y = 10;
+const NODE_WIDGET_START_Y = 12;
+const NODE_WIDGET_MARGIN = 24;
 const NODE_SLOT_OFFSET_X = 7;
+const POSITIVE_PROMPT_MIN_HEIGHT = 136;
+const NEGATIVE_PROMPT_MIN_HEIGHT = 68;
 
-const BASE_OUTPUT_COUNT = 3; // 项目名(0), 正面提示词(1), 负面提示词(2)
-const EXTRA_OUTPUT_DEFS = [
-  { name: "说明信息", type: "STRING" },
-  { name: "输出目录", type: "STRING" },
-];
+const HIDDEN_BY_DEFAULT_OUTPUT_NAMES = new Set(["说明信息", "输出目录"]);
+const HIDDEN_SLOT_OFFSCREEN_POS = [-99999, -99999];
 const SLOT_TO_WIDGET_NAME = {
   项目名: "项目名",
+  说明信息: "说明信息",
   正面提示词: "正面提示词",
   负面提示词: "负面提示词",
-  说明信息: "说明信息",
 };
 const MULTILINE_WIDGET_META = {
   正面提示词: { placeholder: "正面提示词...", title: "正面提示词" },
   负面提示词: { placeholder: "负面提示词...", title: "负面提示词" },
-  说明信息: { placeholder: "项目说明信息...", title: "说明信息" },
 };
 
 const INVALID_NAME_RE = /[<>:"/\\|?*\x00-\x1f]/;
@@ -181,7 +180,7 @@ async function copyTextToClipboard(text) {
   }
 }
 
-function validateProjectNameClient(rawName) {
+function validateProjectNameClient(rawName, currentName = "") {
   const cleaned = String(rawName || "").trim();
   if (!cleaned) return "项目名不能为空";
   if (cleaned.length > 120) return "项目名长度不能超过 120 个字符";
@@ -201,7 +200,12 @@ function validateProjectNameClient(rawName) {
   if (WINDOWS_RESERVED_NAMES.has(stemUpper)) {
     return `项目名不能使用系统保留名称 '${cleaned}'`;
   }
-  if (state.projects.some((p) => p.name === cleaned)) {
+  if (
+    cleaned !== currentName &&
+    state.projects.some(
+      (p) => p.name === cleaned && p.name !== currentName
+    )
+  ) {
     return `项目 '${cleaned}' 已存在`;
   }
   return "";
@@ -280,6 +284,19 @@ function clearProjectFromNodes(deletedName) {
       setWidgetValue(node, "正面提示词", "");
       setWidgetValue(node, "负面提示词", "");
       setWidgetValue(node, "说明信息", "");
+      node.setDirtyCanvas?.(true, true);
+    }
+  }
+}
+
+function renameProjectOnNodes(oldName, updatedProject) {
+  for (const node of getManagerNodes()) {
+    const w = getWidget(node, "项目名");
+    if ((w && w.value === oldName) || node === state.activeNode) {
+      setWidgetValue(node, "项目名", updatedProject.name || "");
+      setWidgetValue(node, "说明信息", updatedProject.description || "");
+      setWidgetValue(node, "正面提示词", updatedProject.positive_prompt || "");
+      setWidgetValue(node, "负面提示词", updatedProject.negative_prompt || "");
       node.setDirtyCanvas?.(true, true);
     }
   }
@@ -403,26 +420,47 @@ function clearSaveTimer() {
   }
 }
 
-async function saveCurrentProject({ manual = false } = {}) {
+async function saveCurrentProject({ manual = false, includeRename = false } = {}) {
   clearSaveTimer();
   const refs = state.formRefs;
   if (!refs || !state.selectedProject || refs.projectName !== state.selectedProject.name) {
     return true;
   }
-  if (!manual && !state.dirty) {
+
+  const targetName = refs.projectName;
+  const requestedName = refs.nameInput ? refs.nameInput.value.trim() : targetName;
+  const wantsRename = Boolean(includeRename && requestedName !== targetName);
+
+  if (wantsRename) {
+    const nameErr = validateProjectNameClient(requestedName, targetName);
+    if (nameErr) {
+      if (refs.nameErrBox) {
+        refs.nameErrBox.textContent = nameErr;
+        refs.nameErrBox.style.display = "block";
+      }
+      setStatus(nameErr, "error");
+      refs.nameInput?.focus();
+      return false;
+    }
+  }
+
+  if (!manual && !wantsRename && !state.dirty) {
     return true;
   }
 
-  const targetName = refs.projectName;
   const payload = {
     description: refs.descInput.value,
     positive_prompt: refs.posInput.value,
     negative_prompt: refs.negInput.value,
   };
+  if (wantsRename) {
+    payload.new_name = requestedName;
+  }
 
   state.isSaving = true;
   if (refs.saveBtn) refs.saveBtn.disabled = true;
-  updateSaveBadge("saving", "保存中...");
+  if (refs.renameBtn) refs.renameBtn.disabled = true;
+  updateSaveBadge("saving", wantsRename ? "重命名并保存中..." : "保存中...");
 
   const runSave = async () => {
     try {
@@ -432,11 +470,19 @@ async function saveCurrentProject({ manual = false } = {}) {
       });
       if (!res.ok) {
         updateSaveBadge("error", "保存失败");
-        setStatus(res.data?.error || "保存失败", "error");
+        const errMsg = res.data?.error || (wantsRename ? "重命名项目失败" : "保存失败");
+        if (wantsRename && refs.nameErrBox) {
+          refs.nameErrBox.textContent = errMsg;
+          refs.nameErrBox.style.display = "block";
+        }
+        setStatus(errMsg, "error");
         return false;
       }
 
       const savedProject = res.data.project;
+      const newName = savedProject.name;
+      const renamed = newName !== targetName;
+
       const idx = state.projects.findIndex((p) => p.name === targetName);
       if (idx !== -1) {
         state.projects[idx] = savedProject;
@@ -451,24 +497,56 @@ async function saveCurrentProject({ manual = false } = {}) {
           state.formRefs.posInput.value !== payload.positive_prompt ||
           state.formRefs.negInput.value !== payload.negative_prompt;
 
+        state.selectedName = newName;
         state.selectedProject = savedProject;
-        syncProjectToNode(savedProject);
+        state.formRefs.projectName = newName;
+        if (state.formRefs.titleEl) {
+          state.formRefs.titleEl.textContent = newName;
+        }
+        if (state.formRefs.nameInput && renamed) {
+          state.formRefs.nameInput.value = newName;
+        }
+        if (state.formRefs.nameErrBox) {
+          state.formRefs.nameErrBox.textContent = "";
+          state.formRefs.nameErrBox.style.display = "none";
+        }
+
+        if (renamed) {
+          renameProjectOnNodes(targetName, savedProject);
+        } else {
+          syncProjectToNode(savedProject);
+        }
+
         state.dirty = changedDuringSave;
         updateSaveBadge(changedDuringSave ? "dirty" : "saved", changedDuringSave ? "未保存" : "已保存");
         renderProjectList();
+
+        if (renamed) {
+          const imgRes = await apiRequest(`/projects/${encodeURIComponent(newName)}/images`);
+          if (state.selectedName === newName && imgRes.ok) {
+            state.images = imgRes.data.images || [];
+            renderImageGrid();
+          }
+        }
+
         if (changedDuringSave) {
           scheduleAutoSave();
         }
       }
 
-      if (manual) {
-        setStatus(`已保存项目配置：${targetName}`, "success");
+      if (renamed) {
+        setStatus(`已将项目「${targetName}」重命名为「${newName}」（目录已同步更新）`, "success");
+      } else if (manual) {
+        setStatus(`已保存项目配置：${newName}`, "success");
       }
       return true;
     } finally {
       state.isSaving = false;
       if (state.formRefs?.saveBtn) {
         state.formRefs.saveBtn.disabled = false;
+      }
+      if (state.formRefs?.updateRenameBtnState) {
+        state.formRefs.updateRenameBtnState();
       }
     }
   };
@@ -1147,6 +1225,7 @@ function renderProjectDetails() {
     return;
   }
 
+  const titleEl = el("div", { className: "pm-details-title", textContent: proj.name });
   const saveBadge = el("span", {
     className: "pm-save-badge pm-save-saved",
     textContent: "已保存",
@@ -1154,7 +1233,44 @@ function renderProjectDetails() {
   const saveBtn = el("button", {
     className: "pm-btn pm-btn-primary",
     textContent: "保存配置",
-    onClick: () => saveCurrentProject({ manual: true }),
+    onClick: () => saveCurrentProject({ manual: true, includeRename: true }),
+  });
+
+  const nameInput = el("input", {
+    className: "pm-input",
+    type: "text",
+    value: proj.name || "",
+    placeholder: "项目名（修改后同步重命名项目目录）",
+  });
+  const nameErrBox = el("div", { className: "pm-inline-error", style: "display:none;" });
+  const renameBtn = el("button", {
+    className: "pm-btn",
+    textContent: "修改名称",
+    disabled: true,
+    onClick: () => saveCurrentProject({ manual: true, includeRename: true }),
+  });
+
+  const updateRenameBtnState = () => {
+    const current = state.formRefs?.projectName || proj.name;
+    const candidate = nameInput.value.trim();
+    if (candidate === current) {
+      nameErrBox.textContent = "";
+      nameErrBox.style.display = "none";
+      renameBtn.disabled = true;
+      return;
+    }
+    const err = validateProjectNameClient(candidate, current);
+    nameErrBox.textContent = err;
+    nameErrBox.style.display = err ? "block" : "none";
+    renameBtn.disabled = Boolean(err) || state.isSaving;
+  };
+
+  nameInput.addEventListener("input", updateRenameBtnState);
+  nameInput.addEventListener("keydown", (e) => {
+    if (e.key === "Enter" && !renameBtn.disabled) {
+      e.preventDefault();
+      saveCurrentProject({ manual: true, includeRename: true });
+    }
   });
 
   const descInput = el("input", {
@@ -1164,7 +1280,7 @@ function renderProjectDetails() {
     placeholder: "项目说明信息",
   });
   const posInput = el("textarea", {
-    className: "pm-textarea",
+    className: "pm-textarea pm-textarea-positive",
     placeholder: "输入正面提示词...",
   });
   posInput.value = proj.positive_prompt || "";
@@ -1186,6 +1302,11 @@ function renderProjectDetails() {
 
   state.formRefs = {
     projectName: proj.name,
+    titleEl,
+    nameInput,
+    nameErrBox,
+    renameBtn,
+    updateRenameBtnState,
     descInput,
     posInput,
     negInput,
@@ -1193,21 +1314,24 @@ function renderProjectDetails() {
     saveBtn,
   };
 
+  const getCurrentProjectName = () => state.formRefs?.projectName || proj.name;
+
   const openDir = async () => {
-    const res = await apiRequest(`/projects/${encodeURIComponent(proj.name)}/open`, {
+    const currentName = getCurrentProjectName();
+    const res = await apiRequest(`/projects/${encodeURIComponent(currentName)}/open`, {
       method: "POST",
     });
     if (!res.ok) {
       setStatus(res.data?.error || "打开目录失败", "error", {
-        copyPath: res.data?.path || proj.output_dir || "",
+        copyPath: res.data?.path || state.selectedProject?.output_dir || "",
       });
       return;
     }
-    setStatus(`已请求打开目录：${res.data.path || proj.output_dir}`, "success");
+    setStatus(`已请求打开目录：${res.data.path || state.selectedProject?.output_dir}`, "success");
   };
 
   const refreshImages = async () => {
-    const targetName = proj.name;
+    const targetName = getCurrentProjectName();
     const [res] = await Promise.all([
       apiRequest(`/projects/${encodeURIComponent(targetName)}/images`),
       loadProjects(),
@@ -1226,7 +1350,7 @@ function renderProjectDetails() {
   detailsEl.appendChild(
     el("div", { className: "pm-details-header" }, [
       el("div", { className: "pm-details-title-group" }, [
-        el("div", { className: "pm-details-title", textContent: proj.name }),
+        titleEl,
         saveBadge,
       ]),
       el("div", { className: "pm-details-actions" }, [
@@ -1235,7 +1359,7 @@ function renderProjectDetails() {
           className: "pm-btn",
           textContent: "复制项目",
           onClick: () =>
-            openCopyProjectModal(proj.name, async (copied) => {
+            openCopyProjectModal(getCurrentProjectName(), async (copied) => {
               await loadProjects();
               await selectProject(copied.name);
               setStatus(`已复制项目：${copied.name}`, "success");
@@ -1246,13 +1370,21 @@ function renderProjectDetails() {
           className: "pm-btn pm-btn-danger",
           textContent: "删除项目",
           onClick: () =>
-            deleteProjectWithConfirm(proj.name, async () => {
+            deleteProjectWithConfirm(getCurrentProjectName(), async () => {
               await loadProjects();
               renderProjectList();
               renderProjectDetails();
             }),
         }),
       ]),
+    ])
+  );
+
+  detailsEl.appendChild(
+    el("div", { className: "pm-field" }, [
+      el("label", { className: "pm-label", textContent: "项目名" }),
+      el("div", { className: "pm-rename-row" }, [nameInput, renameBtn]),
+      nameErrBox,
     ])
   );
 
@@ -1463,6 +1595,143 @@ function attachGlobalMenuButton() {
   }
 }
 
+export function applyWidgetSideMargin(widget, margin = NODE_WIDGET_MARGIN) {
+  if (!widget || widget.__pmMarginApplied) return;
+  widget.__pmMarginApplied = true;
+
+  const isDomWidget = Boolean(widget.element || widget.inputEl);
+  if (isDomWidget) {
+    if (widget.options && typeof widget.options === "object") {
+      widget.options.margin = margin;
+    } else {
+      widget.options = { margin };
+    }
+  }
+
+  const marginDesc = Object.getOwnPropertyDescriptor(widget, "margin");
+  if (!("margin" in widget) || (marginDesc && marginDesc.writable)) {
+    widget.margin = margin;
+  }
+
+  if (typeof widget.drawWidget === "function") {
+    const origDrawWidget = widget.drawWidget;
+    widget.drawWidget = function (ctx, options) {
+      const nextOptions = options ? { ...options, margin } : { margin };
+      return origDrawWidget.call(this, ctx, nextOptions);
+    };
+  } else if (!isDomWidget && typeof widget.draw === "function") {
+    const origDraw = widget.draw;
+    const extra = Math.max(0, margin - 15);
+    widget.draw = function (ctx, node, widgetWidth, y, H) {
+      if (extra <= 0) {
+        return origDraw.call(this, ctx, node, widgetWidth, y, H);
+      }
+      ctx.save();
+      ctx.translate(extra, 0);
+      try {
+        return origDraw.call(this, ctx, node, Math.max(40, widgetWidth - extra * 2), y, H);
+      } finally {
+        ctx.restore();
+      }
+    };
+  }
+}
+
+export function computePromptWidgetHeights(node) {
+  const fixedRowsHeight = NODE_WIDGET_START_Y + 24 + 24 + 24 + 16; // 项目名 + 说明信息 + 拦截存储目录 + 边距
+  const extraOutputHeight = node?.properties?.showExtraOutputs ? 26 : 0;
+  const nodeHeight = Number(node?.size?.[1]) || 320;
+  const available = Math.max(
+    POSITIVE_PROMPT_MIN_HEIGHT + NEGATIVE_PROMPT_MIN_HEIGHT,
+    nodeHeight - fixedRowsHeight - extraOutputHeight - 8
+  );
+  const positiveHeight = Math.max(
+    POSITIVE_PROMPT_MIN_HEIGHT,
+    Math.round((available * 2) / 3)
+  );
+  const negativeHeight = Math.max(
+    NEGATIVE_PROMPT_MIN_HEIGHT,
+    available - positiveHeight
+  );
+  return { positiveHeight, negativeHeight };
+}
+
+export function applyPromptWidgetHeights(node) {
+  const posWidget = getWidget(node, "正面提示词");
+  const negWidget = getWidget(node, "负面提示词");
+
+  const configureHeight = (widget, key, minHeight) => {
+    if (!widget || widget.__pmHeightConfigured) return;
+    widget.__pmHeightConfigured = true;
+
+    const getHeight = () => computePromptWidgetHeights(node)[key];
+    if (widget.options && typeof widget.options === "object") {
+      widget.options.getMinHeight = () => minHeight;
+      widget.options.getHeight = getHeight;
+      widget.options.getMaxHeight = getHeight;
+    } else {
+      widget.options = {
+        getMinHeight: () => minHeight,
+        getHeight,
+        getMaxHeight: getHeight,
+      };
+    }
+
+    widget.computeSize = (width) => [width || node?.size?.[0] || 340, getHeight()];
+    widget.computeLayoutSize = () => {
+      const h = getHeight();
+      return {
+        minHeight,
+        prefHeight: h,
+        maxHeight: h,
+        minWidth: 120,
+      };
+    };
+  };
+
+  configureHeight(posWidget, "positiveHeight", POSITIVE_PROMPT_MIN_HEIGHT);
+  configureHeight(negWidget, "negativeHeight", NEGATIVE_PROMPT_MIN_HEIGHT);
+}
+
+export function configureNodeWidgetInteractions(node, openModalFn = openManagerModal) {
+  const nameWidget = getWidget(node, "项目名");
+  if (nameWidget && !nameWidget.__pmClickModalBound) {
+    nameWidget.__pmClickModalBound = true;
+    let lastTriggerTs = 0;
+    const triggerOpen = () => {
+      const now = Date.now();
+      if (now - lastTriggerTs < 250) return;
+      lastTriggerTs = now;
+      openModalFn(node);
+    };
+    nameWidget.onClick = () => {
+      triggerOpen();
+    };
+    nameWidget.mouse = function (event) {
+      if (
+        !event ||
+        event.type === "pointerdown" ||
+        event.type === "mousedown" ||
+        event.type === "click"
+      ) {
+        triggerOpen();
+      }
+      return true;
+    };
+  }
+
+  const descWidget = getWidget(node, "说明信息");
+  if (descWidget && !descWidget.__pmReadonlyBound) {
+    descWidget.__pmReadonlyBound = true;
+    descWidget.onClick = () => {};
+    descWidget.mouse = () => true;
+    if (descWidget.inputEl) {
+      descWidget.inputEl.readOnly = true;
+      descWidget.inputEl.disabled = true;
+    }
+  }
+}
+
 function bindNodeWidgetSync(node) {
   const interceptWidget = getWidget(node, "拦截存储目录");
   if (interceptWidget && !interceptWidget.__pmBound) {
@@ -1486,6 +1755,13 @@ function bindNodeWidgetSync(node) {
     };
   }
 
+  configureNodeWidgetInteractions(node);
+  applyPromptWidgetHeights(node);
+
+  for (const widget of node?.widgets || []) {
+    applyWidgetSideMargin(widget, NODE_WIDGET_MARGIN);
+  }
+
   for (const [widgetName, meta] of Object.entries(MULTILINE_WIDGET_META)) {
     const widget = getWidget(node, widgetName);
     if (widget?.inputEl) {
@@ -1494,6 +1770,24 @@ function bindNodeWidgetSync(node) {
       }
       widget.inputEl.title = meta.title;
     }
+  }
+}
+
+async function syncNodeFromServerIfBound(node) {
+  const pName = String(getWidget(node, "项目名")?.value || "").trim();
+  if (!pName) return;
+  try {
+    const res = await apiRequest(`/projects/${encodeURIComponent(pName)}`);
+    if (!res.ok || !res.data?.project) return;
+    const currentName = String(getWidget(node, "项目名")?.value || "").trim();
+    if (currentName !== pName) return;
+    const project = res.data.project;
+    setWidgetValue(node, "说明信息", project.description || "");
+    setWidgetValue(node, "正面提示词", project.positive_prompt || "");
+    setWidgetValue(node, "负面提示词", project.negative_prompt || "");
+    node.setDirtyCanvas?.(true, true);
+  } catch {
+    // Ignore transient load failures
   }
 }
 
@@ -1535,8 +1829,6 @@ function computeWidgetRects(node) {
       if (Array.isArray(sz) && sz[1] > 0) {
         height = sz[1];
       }
-    } else if (w.name === "pm_controls") {
-      height = 44;
     } else if (w.inputEl) {
       height = 60;
     }
@@ -1552,9 +1844,22 @@ function computeWidgetRects(node) {
   return { rects, lastBottom };
 }
 
+export function isOutputSlotHidden(node, slotIndex) {
+  if (node?.properties?.showExtraOutputs) return false;
+  const slot = node?.outputs?.[slotIndex];
+  if (!slot) return false;
+  if (Array.isArray(slot.links) && slot.links.length > 0) return false;
+  return HIDDEN_BY_DEFAULT_OUTPUT_NAMES.has(slot.name);
+}
+
 export function computeOutputSlotLocalPos(node, slotIndex) {
   const slot = node?.outputs?.[slotIndex];
   if (!slot) return null;
+
+  if (isOutputSlotHidden(node, slotIndex)) {
+    slot.label = " ";
+    return [...HIDDEN_SLOT_OFFSCREEN_POS];
+  }
 
   const nodeWidth = node?.size?.[0] || 340;
   const localX = Math.max(20, nodeWidth - NODE_SLOT_OFFSET_X);
@@ -1568,8 +1873,14 @@ export function computeOutputSlotLocalPos(node, slotIndex) {
 
   // Standalone outputs without a matching widget (e.g. 输出目录) sit cleanly at the bottom
   slot.label = slot.name;
-  const extraOrder = Math.max(0, slotIndex - (BASE_OUTPUT_COUNT + 1));
-  return [localX, lastBottom + 14 + extraOrder * 20];
+  let standaloneIdx = 0;
+  for (let i = 0; i < slotIndex; i += 1) {
+    const prev = node.outputs[i];
+    if (prev && !isOutputSlotHidden(node, i) && !SLOT_TO_WIDGET_NAME[prev.name]) {
+      standaloneIdx += 1;
+    }
+  }
+  return [localX, lastBottom + 14 + standaloneIdx * 20];
 }
 
 export function syncOutputSlotPositions(node) {
@@ -1606,9 +1917,10 @@ export function syncOutputSlotPositions(node) {
 
 function hasExtraOutputLinks(node) {
   if (!Array.isArray(node?.outputs)) return false;
-  for (let i = BASE_OUTPUT_COUNT; i < node.outputs.length; i += 1) {
-    const links = node.outputs[i]?.links;
-    if (Array.isArray(links) && links.length > 0) {
+  for (let i = 0; i < node.outputs.length; i += 1) {
+    const slot = node.outputs[i];
+    if (!slot || !HIDDEN_BY_DEFAULT_OUTPUT_NAMES.has(slot.name)) continue;
+    if (Array.isArray(slot.links) && slot.links.length > 0) {
       return true;
     }
   }
@@ -1621,23 +1933,62 @@ export function applyExtraOutputsVisibility(node, show) {
   const visible = Boolean(show);
   node.properties.showExtraOutputs = visible;
 
-  if (!Array.isArray(node.outputs)) return;
-
-  if (!visible) {
-    while (node.outputs.length > BASE_OUTPUT_COUNT) {
-      node.removeOutput(node.outputs.length - 1);
-    }
-  } else {
-    for (let i = 0; i < EXTRA_OUTPUT_DEFS.length; i += 1) {
-      const targetIndex = BASE_OUTPUT_COUNT + i;
-      const def = EXTRA_OUTPUT_DEFS[i];
-      if (!node.outputs[targetIndex]) {
-        node.addOutput(def.name, def.type);
+  if (!visible && Array.isArray(node.outputs)) {
+    for (let i = 0; i < node.outputs.length; i += 1) {
+      const slot = node.outputs[i];
+      if (slot && HIDDEN_BY_DEFAULT_OUTPUT_NAMES.has(slot.name)) {
+        if (Array.isArray(slot.links) && slot.links.length > 0) {
+          node.disconnectOutput?.(i);
+        }
       }
     }
   }
 
   syncOutputSlotPositions(node);
+}
+
+export function installCanvasSlotVisibilityPatch(canvasClass = null) {
+  const CanvasCtor = canvasClass || globalThis.LGraphCanvas || app.canvas?.constructor;
+  if (!CanvasCtor?.prototype || CanvasCtor.prototype.__pmSlotVisibilityPatched) {
+    return;
+  }
+  CanvasCtor.prototype.__pmSlotVisibilityPatched = true;
+
+  if (typeof CanvasCtor.prototype.drawNode === "function") {
+    const origDrawNode = CanvasCtor.prototype.drawNode;
+    CanvasCtor.prototype.drawNode = function (node, ctx) {
+      if (
+        node?.comfyClass === NODE_TYPE &&
+        !node.flags?.collapsed &&
+        Array.isArray(node.outputs) &&
+        !node.properties?.showExtraOutputs
+      ) {
+        syncOutputSlotPositions(node);
+        const origOutputs = node.outputs;
+        const visibleOutputs = origOutputs.filter(
+          (_slot, idx) => !isOutputSlotHidden(node, idx)
+        );
+        node.outputs = visibleOutputs;
+        try {
+          return origDrawNode.apply(this, arguments);
+        } finally {
+          node.outputs = origOutputs;
+        }
+      }
+      return origDrawNode.apply(this, arguments);
+    };
+  }
+
+  if (typeof CanvasCtor.prototype.isOverNodeOutput === "function") {
+    const origIsOverNodeOutput = CanvasCtor.prototype.isOverNodeOutput;
+    CanvasCtor.prototype.isOverNodeOutput = function (node, x, y, pos) {
+      const idx = origIsOverNodeOutput.apply(this, arguments);
+      if (idx >= 0 && node?.comfyClass === NODE_TYPE && isOutputSlotHidden(node, idx)) {
+        return -1;
+      }
+      return idx;
+    };
+  }
 }
 
 function ensureExtraOutputSpace(node) {
@@ -1655,6 +2006,7 @@ app.registerExtension({
     injectStylesheet();
     installQueueInterceptor();
     installExecutedListener();
+    installCanvasSlotVisibilityPatch();
     attachGlobalMenuButton();
   },
   async beforeRegisterNodeDef(nodeType, nodeData) {
@@ -1665,6 +2017,7 @@ app.registerExtension({
       const result = origOnNodeCreated?.apply(this, arguments);
 
       injectStylesheet();
+      installCanvasSlotVisibilityPatch();
       this.widgets_up = true;
       this.widgets_start_y = NODE_WIDGET_START_Y;
       this.properties = this.properties || {};
@@ -1674,37 +2027,8 @@ app.registerExtension({
 
       bindNodeWidgetSync(this);
 
-      const bar = el("div", { className: "pm-node-bar" }, [
-        el("div", { className: "pm-node-bar-row" }, [
-          el("button", {
-            className: "pm-btn pm-btn-primary pm-btn-block",
-            textContent: "创建项目",
-            onClick: () =>
-              openCreateProjectModal(async (created) => {
-                state.activeNode = this;
-                state.selectedName = created.name;
-                state.selectedProject = created;
-                syncProjectToNode(created, this);
-                await loadProjects();
-                await openManagerModal(this);
-              }),
-          }),
-          el("button", {
-            className: "pm-btn pm-btn-block",
-            textContent: "项目列表 / 详情",
-            onClick: () => openManagerModal(this),
-          }),
-        ]),
-      ]);
-
-      this.addDOMWidget("pm_controls", "pm_controls", bar, {
-        serialize: false,
-        hideOnZoom: false,
-        getMinHeight: () => 44,
-      });
-
       applyExtraOutputsVisibility(this, Boolean(this.properties.showExtraOutputs));
-      this.setSize([Math.max(this.size[0] || 320, 340), Math.max(this.size[1] || 300, 320)]);
+      this.setSize([Math.max(this.size[0] || 320, 340), Math.max(this.size[1] || 320, 320)]);
       syncOutputSlotPositions(this);
       return result;
     };
@@ -1712,6 +2036,7 @@ app.registerExtension({
     const origOnConfigure = nodeType.prototype.onConfigure;
     nodeType.prototype.onConfigure = function () {
       const result = origOnConfigure?.apply(this, arguments);
+      installCanvasSlotVisibilityPatch();
       this.widgets_up = true;
       this.widgets_start_y = NODE_WIDGET_START_Y;
       this.properties = this.properties || {};
@@ -1721,8 +2046,20 @@ app.registerExtension({
       applyExtraOutputsVisibility(this, shouldShow);
       ensureExtraOutputSpace(this);
       syncOutputSlotPositions(this);
+      syncNodeFromServerIfBound(this);
       return result;
     };
+
+    const origGetSlotInPosition = nodeType.prototype.getSlotInPosition;
+    if (typeof origGetSlotInPosition === "function") {
+      nodeType.prototype.getSlotInPosition = function (x, y) {
+        const hit = origGetSlotInPosition.apply(this, arguments);
+        if (hit && hit.output && isOutputSlotHidden(this, hit.slot)) {
+          return null;
+        }
+        return hit;
+      };
+    }
 
     const origGetConnectionPos = nodeType.prototype.getConnectionPos;
     nodeType.prototype.getConnectionPos = function (isInput, slotNumber, out) {
@@ -1787,9 +2124,19 @@ app.registerExtension({
     const origComputeSize = nodeType.prototype.computeSize;
     nodeType.prototype.computeSize = function (out) {
       const size = origComputeSize?.apply(this, arguments) || [340, 320];
+      const minPromptNodeHeight =
+        NODE_WIDGET_START_Y +
+        24 +
+        24 +
+        24 +
+        16 +
+        POSITIVE_PROMPT_MIN_HEIGHT +
+        NEGATIVE_PROMPT_MIN_HEIGHT +
+        8;
+      size[1] = Math.max(size[1], minPromptNodeHeight);
       if (this.properties?.showExtraOutputs) {
         const { lastBottom } = computeWidgetRects(this);
-        size[1] = Math.max(size[1], lastBottom + 26);
+        size[1] = Math.max(size[1], lastBottom + 26, minPromptNodeHeight + 26);
       }
       return size;
     };
@@ -1799,18 +2146,37 @@ app.registerExtension({
       const result = origGetExtraMenuOptions?.apply(this, arguments);
       if (Array.isArray(options)) {
         const isShown = Boolean(this.properties?.showExtraOutputs);
-        options.push(null, {
-          content: isShown
-            ? "隐藏「说明信息 / 输出目录」连接点"
-            : "显示「说明信息 / 输出目录」连接点",
-          callback: () => {
-            applyExtraOutputsVisibility(this, !isShown);
-            if (!isShown) {
-              ensureExtraOutputSpace(this);
-            }
-            this.setDirtyCanvas?.(true, true);
+        options.push(
+          null,
+          {
+            content: "创建项目",
+            callback: () =>
+              openCreateProjectModal(async (created) => {
+                state.activeNode = this;
+                state.selectedName = created.name;
+                state.selectedProject = created;
+                syncProjectToNode(created, this);
+                await loadProjects();
+                await openManagerModal(this);
+              }),
           },
-        });
+          {
+            content: "打开项目列表 / 详情",
+            callback: () => openManagerModal(this),
+          },
+          {
+            content: isShown
+              ? "隐藏「说明信息 / 输出目录」连接点"
+              : "显示「说明信息 / 输出目录」连接点",
+            callback: () => {
+              applyExtraOutputsVisibility(this, !isShown);
+              if (!isShown) {
+                ensureExtraOutputSpace(this);
+              }
+              this.setDirtyCanvas?.(true, true);
+            },
+          }
+        );
       }
       return result;
     };

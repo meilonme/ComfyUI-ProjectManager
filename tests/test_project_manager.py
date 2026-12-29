@@ -149,6 +149,43 @@ class TestProjectManagerCore(unittest.TestCase):
         fetched = self.manager.get_project("测试项目")
         self.assertEqual(fetched["positive_prompt"], "1girl, masterwork")
 
+    def test_rename_project_syncs_directory_and_config(self):
+        self.manager.create_project("旧项目", description="旧说明")
+        self.manager.update_project(
+            "旧项目",
+            positive_prompt="pos text",
+            negative_prompt="neg text",
+        )
+        (self.out_dir / "旧项目" / "sample.png").write_bytes(b"png-bytes")
+        self.manager.create_project("已存在项目")
+
+        with self.assertRaises(ProjectExistsError):
+            self.manager.rename_project("旧项目", "已存在项目")
+
+        with self.assertRaises(ProjectNotFoundError):
+            self.manager.rename_project("不存在的项目", "新名字")
+
+        renamed = self.manager.rename_project("旧项目", "新项目")
+        self.assertEqual(renamed["name"], "新项目")
+        self.assertEqual(renamed["description"], "旧说明")
+        self.assertEqual(renamed["positive_prompt"], "pos text")
+        self.assertEqual(renamed["negative_prompt"], "neg text")
+        self.assertEqual(renamed["image_count"], 1)
+        self.assertFalse((self.out_dir / "旧项目").exists())
+        self.assertTrue((self.out_dir / "新项目" / "project.json").is_file())
+        self.assertTrue((self.out_dir / "新项目" / "sample.png").is_file())
+
+        # update_project with new_name renames directory and updates fields together
+        updated = self.manager.update_project(
+            "新项目",
+            new_name="最终项目",
+            description="最终说明",
+        )
+        self.assertEqual(updated["name"], "最终项目")
+        self.assertEqual(updated["description"], "最终说明")
+        self.assertFalse((self.out_dir / "新项目").exists())
+        self.assertTrue((self.out_dir / "最终项目" / "sample.png").is_file())
+
     def test_empty_config_file_is_tolerated(self):
         proj_dir = self.out_dir / "空配置项目"
         proj_dir.mkdir(parents=True, exist_ok=True)
@@ -315,6 +352,17 @@ class TestProjectManagerCore(unittest.TestCase):
         self.assertEqual(prompt["3"]["inputs"]["filename_prefix"], "Demo/Demo")
 
     def test_node_outputs_and_is_changed(self):
+        required = nodes_mod.ProjectManagerNode.INPUT_TYPES()["required"]
+        self.assertEqual(
+            list(required.keys()),
+            ["项目名", "说明信息", "正面提示词", "负面提示词", "拦截存储目录"],
+        )
+        self.assertFalse(required["说明信息"][1]["multiline"])
+        self.assertEqual(
+            nodes_mod.ProjectManagerNode.RETURN_NAMES,
+            ("项目名", "说明信息", "正面提示词", "负面提示词", "输出目录"),
+        )
+
         self.manager.create_project("节点项目", description="测试节点输出")
         self.manager.update_project(
             "节点项目",
@@ -334,15 +382,15 @@ class TestProjectManagerCore(unittest.TestCase):
 
             out = node.execute(
                 项目名="节点项目",
+                说明信息="stale",
                 正面提示词="stale",
                 负面提示词="stale",
-                说明信息="stale",
                 拦截存储目录=True,
             )
         self.assertEqual(out[0], "节点项目")
-        self.assertEqual(out[1], "updated prompt")
-        self.assertEqual(out[2], "neg prompt")
-        self.assertEqual(out[3], "测试节点输出")
+        self.assertEqual(out[1], "测试节点输出")
+        self.assertEqual(out[2], "updated prompt")
+        self.assertEqual(out[3], "neg prompt")
         self.assertEqual(Path(out[4]), self.out_dir.resolve() / "节点项目")
 
 
@@ -542,6 +590,30 @@ class TestServerRoutes(unittest.TestCase):
             )
             self.assertEqual(resp.status, 201)
             self.assertEqual(resp.payload["project"]["image_count"], 0)
+
+            # Rename via POST /rename
+            resp = self._run(
+                self.routes.handlers[("POST", "/project_manager/projects/{name}/rename")](
+                    _MockRequest(match_info={"name": "拷贝项目"}, body={"new_name": "改名后项目"})
+                )
+            )
+            self.assertEqual(resp.status, 200)
+            self.assertEqual(resp.payload["project"]["name"], "改名后项目")
+            self.assertTrue((self.out_dir / "改名后项目" / "project.json").is_file())
+            self.assertFalse((self.out_dir / "拷贝项目").exists())
+
+            # Rename + update via PUT
+            resp = self._run(
+                self.routes.handlers[("PUT", "/project_manager/projects/{name}")](
+                    _MockRequest(
+                        match_info={"name": "改名后项目"},
+                        body={"new_name": "改名并更新", "description": "new desc"},
+                    )
+                )
+            )
+            self.assertEqual(resp.status, 200)
+            self.assertEqual(resp.payload["project"]["name"], "改名并更新")
+            self.assertEqual(resp.payload["project"]["description"], "new desc")
 
             # Force delete
             resp = self._run(

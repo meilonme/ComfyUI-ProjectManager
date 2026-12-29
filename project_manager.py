@@ -400,16 +400,73 @@ class ProjectManager:
             "output_dir": str(project_dir),
         }
 
+    def rename_project(self, old_name: str, new_name: str) -> dict[str, Any]:
+        """Rename a project directory and update project.json name atomically."""
+        src_name, src_dir = self._project_dir(old_name)
+        if not src_dir.is_dir():
+            raise ProjectNotFoundError(f"项目 '{src_name}' 不存在")
+
+        dst_name, dst_dir = self._project_dir(new_name)
+        if dst_name == src_name:
+            return self.get_project(src_name)
+
+        same_case_insensitive = src_name.lower() == dst_name.lower()
+        if dst_dir.exists() and not same_case_insensitive:
+            raise ProjectExistsError(f"目标项目 '{dst_name}' 已存在")
+
+        raw_config = self._read_raw_config(src_dir)
+        normalized = self._normalize_config(raw_config, src_dir, expected_name=dst_name)
+
+        try:
+            if same_case_insensitive and dst_dir.exists():
+                tmp_dir = self.output_dir / f".{src_name}.rename_tmp_{os.getpid()}"
+                src_dir.rename(tmp_dir)
+                try:
+                    tmp_dir.rename(dst_dir)
+                except Exception:
+                    tmp_dir.rename(src_dir)
+                    raise
+            else:
+                src_dir.rename(dst_dir)
+        except OSError as exc:
+            raise ProjectManagerError(
+                f"重命名项目目录失败（目录可能正在被其他程序占用）：{exc}",
+                status=500,
+            ) from exc
+
+        merged = {
+            **raw_config,
+            **normalized,
+            "name": dst_name,
+            "updated_at": _now_iso(),
+        }
+        self._write_config(dst_dir, merged)
+        view = self._normalize_config(merged, dst_dir, expected_name=dst_name)
+        return {
+            **view,
+            "image_count": self._count_images(dst_dir),
+            "output_dir": str(dst_dir),
+        }
+
     def update_project(
         self,
         name: str,
         *,
+        new_name: str | None = None,
         description: str | None = None,
         positive_prompt: str | None = None,
         negative_prompt: str | None = None,
     ) -> dict[str, Any]:
-        """Update editable fields of project.json while preserving any extra keys."""
-        safe_name, project_dir = self._project_dir(name)
+        """Update editable fields of project.json (and optionally rename the directory)."""
+        target_name = name
+        if new_name is not None:
+            cleaned_new = validate_project_name(new_name)
+            cleaned_old = validate_project_name(name)
+            if cleaned_new != cleaned_old:
+                self.rename_project(cleaned_old, cleaned_new)
+                target_name = cleaned_new
+
+        safe_name, project_dir = self._project_dir(target_name)
         if not project_dir.is_dir():
             raise ProjectNotFoundError(f"项目 '{safe_name}' 不存在")
 
@@ -423,6 +480,7 @@ class ProjectManager:
             merged["positive_prompt"] = str(positive_prompt)
         if negative_prompt is not None:
             merged["negative_prompt"] = str(negative_prompt)
+        merged["name"] = safe_name
         merged["updated_at"] = _now_iso()
 
         self._write_config(project_dir, merged)

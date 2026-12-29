@@ -129,6 +129,7 @@ def register_routes(routes: Any, web_module: Any | None = None) -> None:
             body = await _read_json_body(request)
             project = _get_manager().update_project(
                 name,
+                new_name=body.get("new_name") if "new_name" in body else None,
                 description=body.get("description") if "description" in body else None,
                 positive_prompt=(
                     body.get("positive_prompt") if "positive_prompt" in body else None
@@ -142,6 +143,22 @@ def register_routes(routes: Any, web_module: Any | None = None) -> None:
             return _json_error(web, err)
         except Exception as exc:
             logger.exception("Failed to update project")
+            return web.json_response({"ok": False, "error": str(exc)}, status=500)
+
+    @routes.post("/project_manager/projects/{name}/rename")
+    async def rename_project(request: Any) -> Any:
+        try:
+            name = unquote(request.match_info["name"])
+            body = await _read_json_body(request)
+            project = _get_manager().rename_project(
+                old_name=name,
+                new_name=body.get("new_name", ""),
+            )
+            return web.json_response({"ok": True, "project": project})
+        except ProjectManagerError as err:
+            return _json_error(web, err)
+        except Exception as exc:
+            logger.exception("Failed to rename project")
             return web.json_response({"ok": False, "error": str(exc)}, status=500)
 
     @routes.delete("/project_manager/projects/{name}")
