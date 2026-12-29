@@ -1,0 +1,1 @@
+# ComfyUI-ProjectManager 仅依赖 ComfyUI 内置的 Python 标准库与 aiohttp，无需额外安装第三方依赖。
