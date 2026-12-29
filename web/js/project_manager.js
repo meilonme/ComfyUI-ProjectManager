@@ -14,6 +14,7 @@ const POSITIVE_PROMPT_MIN_HEIGHT = 136;
 const NEGATIVE_PROMPT_MIN_HEIGHT = 68;
 
 const HIDDEN_BY_DEFAULT_OUTPUT_NAMES = new Set(["说明信息"]);
+const REMOVED_OUTPUT_NAMES = new Set(["输出目录"]);
 const HIDDEN_SLOT_OFFSCREEN_POS = [-99999, -99999];
 const SLOT_TO_WIDGET_NAME = {
   项目名: "项目名",
@@ -2010,8 +2011,26 @@ function hasExtraOutputLinks(node) {
   return false;
 }
 
+export function removeDeprecatedOutputs(node) {
+  if (!Array.isArray(node?.outputs)) return false;
+  let removed = false;
+  for (let i = node.outputs.length - 1; i >= 0; i -= 1) {
+    const slot = node.outputs[i];
+    if (slot && REMOVED_OUTPUT_NAMES.has(slot.name)) {
+      if (typeof node.removeOutput === "function") {
+        node.removeOutput(i);
+      } else {
+        node.outputs.splice(i, 1);
+      }
+      removed = true;
+    }
+  }
+  return removed;
+}
+
 export function applyExtraOutputsVisibility(node, show) {
   if (!node) return;
+  removeDeprecatedOutputs(node);
   node.properties = node.properties || {};
   const visible = Boolean(show);
   node.properties.showExtraOutputs = visible;
@@ -2195,10 +2214,11 @@ app.registerExtension({
     const origOnDrawForeground = nodeType.prototype.onDrawForeground;
     nodeType.prototype.onDrawForeground = function (ctx) {
       installCanvasSlotVisibilityPatch();
+      const removedDeprecated = removeDeprecatedOutputs(this);
       const result = origOnDrawForeground?.apply(this, arguments);
       const changed = syncOutputSlotPositions(this);
-      if (changed) {
-        this.setDirtyCanvas?.(false, true);
+      if (removedDeprecated || changed) {
+        this.setDirtyCanvas?.(removedDeprecated, true);
       }
       return result;
     };
