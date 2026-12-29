@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 from typing import Any
 
@@ -42,22 +43,25 @@ class ProjectManagerNode:
         }
 
     @classmethod
-    def IS_CHANGED(cls, **kwargs: Any) -> float:
-        # Ensure edits to project.json are reflected on subsequent runs.
+    def IS_CHANGED(cls, **kwargs: Any) -> str | float:
+        # Return a stable fingerprint so edits to project.json trigger re-execution reliably.
         project_name = str(kwargs.get("项目名") or "").strip()
         if not project_name:
             return float("NaN")
         try:
             manager = ProjectManager(get_comfy_output_dir())
             data = manager.get_project(project_name)
-            return hash(
-                (
-                    data.get("updated_at", ""),
-                    data.get("positive_prompt", ""),
-                    data.get("negative_prompt", ""),
-                    data.get("description", ""),
-                    kwargs.get("拦截存储目录", True),
-                )
+            return json.dumps(
+                {
+                    "name": data.get("name", ""),
+                    "updated_at": data.get("updated_at", ""),
+                    "positive_prompt": data.get("positive_prompt", ""),
+                    "negative_prompt": data.get("negative_prompt", ""),
+                    "description": data.get("description", ""),
+                    "intercept": bool(kwargs.get("拦截存储目录", True)),
+                },
+                ensure_ascii=False,
+                sort_keys=True,
             )
         except Exception:
             return float("NaN")

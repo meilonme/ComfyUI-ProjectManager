@@ -4,6 +4,18 @@ import { api } from "../../scripts/api.js";
 const EXTENSION_NAME = "ComfyUI.ProjectManager";
 const NODE_TYPE = "ProjectManagerNode";
 const API_BASE = "/project_manager";
+const AUTOSAVE_DELAY_MS = 500;
+const EXECUTED_REFRESH_DELAY_MS = 450;
+
+const INVALID_NAME_RE = /[<>:"/\\|?*\x00-\x1f]/;
+const WINDOWS_RESERVED_NAMES = new Set([
+  "CON",
+  "PRN",
+  "AUX",
+  "NUL",
+  ...Array.from({ length: 9 }, (_, i) => `COM${i + 1}`),
+  ...Array.from({ length: 9 }, (_, i) => `LPT${i + 1}`),
+]);
 
 const state = {
   projects: [],
@@ -15,8 +27,43 @@ const state = {
   searchQuery: "",
   statusText: "就绪",
   statusType: "info",
+  statusCopyPath: "",
   overlayEl: null,
+  dirty: false,
+  isSaving: false,
+  saveTimer: null,
+  savePromise: null,
+  executedRefreshTimer: null,
+  formRefs: null,
 };
+
+const modalStack = [];
+let globalEscInstalled = false;
+
+function installGlobalEscHandler() {
+  if (globalEscInstalled) return;
+  globalEscInstalled = true;
+  document.addEventListener("keydown", (e) => {
+    if (e.key !== "Escape") return;
+    if (modalStack.length === 0) return;
+    const top = modalStack[modalStack.length - 1];
+    if (top && typeof top.close === "function") {
+      e.preventDefault();
+      e.stopPropagation();
+      top.close();
+    }
+  });
+}
+
+function registerModal(closeFn) {
+  installGlobalEscHandler();
+  const entry = { close: closeFn };
+  modalStack.push(entry);
+  return () => {
+    const idx = modalStack.indexOf(entry);
+    if (idx !== -1) modalStack.splice(idx, 1);
+  };
+}
 
 function injectStylesheet() {
   if (document.getElementById("pm-stylesheet")) return;
@@ -36,6 +83,8 @@ function el(tag, attrs = {}, children = []) {
       node.textContent = value;
     } else if (key.startsWith("on") && typeof value === "function") {
       node.addEventListener(key.slice(2).toLowerCase(), value);
+    } else if (key === "disabled") {
+      node.disabled = Boolean(value);
     } else if (value !== undefined && value !== null) {
       node.setAttribute(key, String(value));
     }
@@ -45,6 +94,14 @@ function el(tag, attrs = {}, children = []) {
     node.appendChild(typeof child === "string" ? document.createTextNode(child) : child);
   }
   return node;
+}
+
+function buildApiUrl(path) {
+  if (!path) return "";
+  if (typeof api.apiURL === "function") {
+    return api.apiURL(path);
+  }
+  return path;
 }
 
 async function apiRequest(path, options = {}) {
@@ -65,13 +122,98 @@ async function apiRequest(path, options = {}) {
   return { ok: resp.ok && data.ok !== false, status: resp.status, data };
 }
 
-function setStatus(text, type = "info") {
+function formatFileSize(bytes) {
+  const num = Number(bytes);
+  if (!Number.isFinite(num) || num < 0) return "";
+  if (num < 1024) return `${num} B`;
+  if (num < 1024 * 1024) return `${(num / 1024).toFixed(1)} KB`;
+  return `${(num / (1024 * 1024)).toFixed(2)} MB`;
+}
+
+function formatDateTime(isoString) {
+  if (!isoString) return "";
+  const date = new Date(isoString);
+  if (Number.isNaN(date.getTime())) return "";
+  return date.toLocaleString();
+}
+
+async function copyTextToClipboard(text) {
+  if (!text) return false;
+  try {
+    if (navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(text);
+      return true;
+    }
+  } catch {
+    // Fallback below
+  }
+  try {
+    const area = document.createElement("textarea");
+    area.value = text;
+    area.style.position = "fixed";
+    area.style.opacity = "0";
+    document.body.appendChild(area);
+    area.select();
+    const ok = document.execCommand("copy");
+    area.remove();
+    return ok;
+  } catch {
+    return false;
+  }
+}
+
+function validateProjectNameClient(rawName) {
+  const cleaned = String(rawName || "").trim();
+  if (!cleaned) return "项目名不能为空";
+  if (cleaned.length > 120) return "项目名长度不能超过 120 个字符";
+  if (cleaned === "." || cleaned === ".." || cleaned.includes("..")) {
+    return "项目名不能包含 '..' 路径跳转字符";
+  }
+  if (cleaned.includes("/") || cleaned.includes("\\")) {
+    return "项目名不能包含路径分隔符 '/' 或 '\\'";
+  }
+  if (INVALID_NAME_RE.test(cleaned)) {
+    return '项目名不能包含非法字符 (< > : " / \\ | ? * 或控制字符)';
+  }
+  if (cleaned.endsWith(".") || cleaned.endsWith(" ")) {
+    return "项目名不能以句点或空格结尾";
+  }
+  const stemUpper = cleaned.split(".")[0].toUpperCase();
+  if (WINDOWS_RESERVED_NAMES.has(stemUpper)) {
+    return `项目名不能使用系统保留名称 '${cleaned}'`;
+  }
+  if (state.projects.some((p) => p.name === cleaned)) {
+    return `项目 '${cleaned}' 已存在`;
+  }
+  return "";
+}
+
+function setStatus(text, type = "info", extra = {}) {
   state.statusText = text;
   state.statusType = type;
+  state.statusCopyPath = extra.copyPath || "";
   const bar = state.overlayEl?.querySelector(".pm-status");
-  if (bar) {
-    bar.textContent = text;
-    bar.className = `pm-status ${type === "info" ? "" : type}`;
+  if (!bar) return;
+
+  bar.className = `pm-status ${type === "info" ? "" : type}`;
+  bar.innerHTML = "";
+  bar.appendChild(el("span", { className: "pm-status-text", textContent: text }));
+
+  if (state.statusCopyPath) {
+    const pathToCopy = state.statusCopyPath;
+    bar.appendChild(
+      el("button", {
+        className: "pm-btn pm-btn-sm",
+        textContent: "复制目录路径",
+        onClick: async () => {
+          const ok = await copyTextToClipboard(pathToCopy);
+          setStatus(
+            ok ? `已复制目录路径：${pathToCopy}` : `无法自动复制，请手动复制：${pathToCopy}`,
+            ok ? "success" : "error"
+          );
+        },
+      })
+    );
   }
 }
 
@@ -88,8 +230,21 @@ function setWidgetValue(node, name, value) {
   }
 }
 
-function syncProjectToNode(project, node = state.activeNode) {
+function getManagerNodes() {
+  return (app.graph?._nodes || []).filter((n) => n?.comfyClass === NODE_TYPE);
+}
+
+function resolveTargetNode() {
+  const nodes = getManagerNodes();
+  if (state.activeNode && nodes.includes(state.activeNode)) {
+    return state.activeNode;
+  }
+  return nodes[0] || null;
+}
+
+function syncProjectToNode(project, node = resolveTargetNode()) {
   if (!node || !project) return;
+  state.activeNode = node;
   setWidgetValue(node, "项目名", project.name || "");
   setWidgetValue(node, "正面提示词", project.positive_prompt || "");
   setWidgetValue(node, "负面提示词", project.negative_prompt || "");
@@ -99,9 +254,7 @@ function syncProjectToNode(project, node = state.activeNode) {
 }
 
 function clearProjectFromNodes(deletedName) {
-  const nodes = app.graph?._nodes || [];
-  for (const node of nodes) {
-    if (node.comfyClass !== NODE_TYPE) continue;
+  for (const node of getManagerNodes()) {
     const w = getWidget(node, "项目名");
     if (w && w.value === deletedName) {
       setWidgetValue(node, "项目名", "");
@@ -113,15 +266,59 @@ function clearProjectFromNodes(deletedName) {
   }
 }
 
-function applyProjectPrefix(prefix, projectName) {
+export function applyProjectPrefix(prefix, projectName) {
   const cleanName = String(projectName || "").trim();
   if (!cleanName) return prefix;
   const normalized = String(prefix || "").replace(/\\/g, "/").replace(/^\/+/, "");
   const target = `${cleanName}/`;
-  if (normalized === cleanName || normalized.startsWith(target)) {
+  if (normalized.startsWith(target)) {
     return normalized;
   }
   return normalized ? `${target}${normalized}` : `${target}ComfyUI`;
+}
+
+export function interceptPromptOutput(output) {
+  if (!output || typeof output !== "object") {
+    return { intercepted: false, projectName: "", modified: 0 };
+  }
+
+  let projectName = "";
+  let shouldIntercept = false;
+
+  // Only intercept when a ProjectManagerNode exists in the submitted prompt graph.
+  for (const nodeData of Object.values(output)) {
+    if (nodeData?.class_type === NODE_TYPE && nodeData?.inputs) {
+      const pName = String(nodeData.inputs["项目名"] || "").trim();
+      const interceptFlag =
+        nodeData.inputs["拦截存储目录"] !== undefined
+          ? Boolean(nodeData.inputs["拦截存储目录"])
+          : true;
+      if (pName && interceptFlag) {
+        projectName = pName;
+        shouldIntercept = true;
+        break;
+      }
+    }
+  }
+
+  if (!shouldIntercept || !projectName) {
+    return { intercepted: false, projectName: "", modified: 0 };
+  }
+
+  let modified = 0;
+  for (const nodeData of Object.values(output)) {
+    const inputs = nodeData?.inputs;
+    if (!inputs || typeof inputs !== "object") continue;
+    if (typeof inputs.filename_prefix === "string") {
+      const updated = applyProjectPrefix(inputs.filename_prefix, projectName);
+      if (updated !== inputs.filename_prefix) {
+        inputs.filename_prefix = updated;
+        modified += 1;
+      }
+    }
+  }
+
+  return { intercepted: true, projectName, modified };
 }
 
 function installQueueInterceptor() {
@@ -131,57 +328,12 @@ function installQueueInterceptor() {
   const originalQueuePrompt = api.queuePrompt.bind(api);
   api.queuePrompt = async function (number, promptData) {
     try {
-      const output = promptData?.output;
-      if (output && typeof output === "object") {
-        let projectName = "";
-        let shouldIntercept = false;
-
-        // 1. Inspect ProjectManagerNode inside the submitted prompt graph.
-        for (const nodeData of Object.values(output)) {
-          if (nodeData?.class_type === NODE_TYPE && nodeData?.inputs) {
-            const pName = String(nodeData.inputs["项目名"] || "").trim();
-            const interceptFlag =
-              nodeData.inputs["拦截存储目录"] !== undefined
-                ? Boolean(nodeData.inputs["拦截存储目录"])
-                : state.interceptSaveDir;
-            if (pName && interceptFlag) {
-              projectName = pName;
-              shouldIntercept = true;
-              break;
-            }
-          }
-        }
-
-        // 2. Fallback to current active selection if the toggle is enabled.
-        if (!shouldIntercept && state.interceptSaveDir && state.selectedName) {
-          const hasManagerNode = (app.graph?._nodes || []).some(
-            (n) => n.comfyClass === NODE_TYPE
-          );
-          if (hasManagerNode) {
-            projectName = state.selectedName;
-            shouldIntercept = true;
-          }
-        }
-
-        if (shouldIntercept && projectName) {
-          let modified = 0;
-          for (const nodeData of Object.values(output)) {
-            const inputs = nodeData?.inputs;
-            if (!inputs || typeof inputs !== "object") continue;
-            if (typeof inputs.filename_prefix === "string") {
-              const updated = applyProjectPrefix(inputs.filename_prefix, projectName);
-              if (updated !== inputs.filename_prefix) {
-                inputs.filename_prefix = updated;
-                modified += 1;
-              }
-            }
-          }
-          if (modified > 0) {
-            console.log(
-              `[ComfyUI-ProjectManager] 已拦截 ${modified} 个输出节点的存储目录，前缀设为: ${projectName}/`
-            );
-          }
-        }
+      await flushPendingSave();
+      const result = interceptPromptOutput(promptData?.output);
+      if (result.intercepted && result.modified > 0) {
+        console.log(
+          `[ComfyUI-ProjectManager] 已拦截 ${result.modified} 个输出节点的存储目录，前缀设为: ${result.projectName}/`
+        );
       }
     } catch (err) {
       console.warn("[ComfyUI-ProjectManager] 拦截存储目录时出错:", err);
@@ -189,6 +341,149 @@ function installQueueInterceptor() {
 
     return originalQueuePrompt(number, promptData);
   };
+}
+
+function installExecutedListener() {
+  if (api.__pmExecutedListenerInstalled) return;
+  api.__pmExecutedListenerInstalled = true;
+
+  api.addEventListener?.("executed", () => {
+    if (!state.overlayEl || !state.selectedName) return;
+    if (state.executedRefreshTimer) {
+      clearTimeout(state.executedRefreshTimer);
+    }
+    state.executedRefreshTimer = setTimeout(async () => {
+      state.executedRefreshTimer = null;
+      if (!state.overlayEl || !state.selectedName) return;
+      const targetName = state.selectedName;
+      const [imgRes] = await Promise.all([
+        apiRequest(`/projects/${encodeURIComponent(targetName)}/images`),
+        loadProjects(),
+      ]);
+      if (state.selectedName !== targetName) return;
+      if (imgRes.ok) {
+        state.images = imgRes.data.images || [];
+        renderImageGrid();
+      }
+      renderProjectList();
+    }, EXECUTED_REFRESH_DELAY_MS);
+  });
+}
+
+function updateSaveBadge(mode, text) {
+  const badge = state.formRefs?.saveBadge;
+  if (!badge) return;
+  badge.className = `pm-save-badge pm-save-${mode}`;
+  badge.textContent = text;
+}
+
+function clearSaveTimer() {
+  if (state.saveTimer) {
+    clearTimeout(state.saveTimer);
+    state.saveTimer = null;
+  }
+}
+
+async function saveCurrentProject({ manual = false } = {}) {
+  clearSaveTimer();
+  const refs = state.formRefs;
+  if (!refs || !state.selectedProject || refs.projectName !== state.selectedProject.name) {
+    return true;
+  }
+  if (!manual && !state.dirty) {
+    return true;
+  }
+
+  const targetName = refs.projectName;
+  const payload = {
+    description: refs.descInput.value,
+    positive_prompt: refs.posInput.value,
+    negative_prompt: refs.negInput.value,
+  };
+
+  state.isSaving = true;
+  if (refs.saveBtn) refs.saveBtn.disabled = true;
+  updateSaveBadge("saving", "保存中...");
+
+  const runSave = async () => {
+    try {
+      const res = await apiRequest(`/projects/${encodeURIComponent(targetName)}`, {
+        method: "PUT",
+        body: JSON.stringify(payload),
+      });
+      if (!res.ok) {
+        updateSaveBadge("error", "保存失败");
+        setStatus(res.data?.error || "保存失败", "error");
+        return false;
+      }
+
+      const savedProject = res.data.project;
+      const idx = state.projects.findIndex((p) => p.name === targetName);
+      if (idx !== -1) {
+        state.projects[idx] = savedProject;
+        state.projects.sort((a, b) =>
+          String(b.updated_at || "").localeCompare(String(a.updated_at || ""))
+        );
+      }
+
+      if (state.selectedName === targetName && state.formRefs?.projectName === targetName) {
+        const changedDuringSave =
+          state.formRefs.descInput.value !== payload.description ||
+          state.formRefs.posInput.value !== payload.positive_prompt ||
+          state.formRefs.negInput.value !== payload.negative_prompt;
+
+        state.selectedProject = savedProject;
+        syncProjectToNode(savedProject);
+        state.dirty = changedDuringSave;
+        updateSaveBadge(changedDuringSave ? "dirty" : "saved", changedDuringSave ? "未保存" : "已保存");
+        renderProjectList();
+        if (changedDuringSave) {
+          scheduleAutoSave();
+        }
+      }
+
+      if (manual) {
+        setStatus(`已保存项目配置：${targetName}`, "success");
+      }
+      return true;
+    } finally {
+      state.isSaving = false;
+      if (state.formRefs?.saveBtn) {
+        state.formRefs.saveBtn.disabled = false;
+      }
+    }
+  };
+
+  const promise = runSave();
+  state.savePromise = promise;
+  const ok = await promise;
+  if (state.savePromise === promise) {
+    state.savePromise = null;
+  }
+  return ok;
+}
+
+function scheduleAutoSave() {
+  state.dirty = true;
+  updateSaveBadge("dirty", "未保存");
+  clearSaveTimer();
+  state.saveTimer = setTimeout(() => {
+    state.saveTimer = null;
+    if (state.dirty && !state.isSaving) {
+      saveCurrentProject({ manual: false });
+    }
+  }, AUTOSAVE_DELAY_MS);
+}
+
+async function flushPendingSave() {
+  clearSaveTimer();
+  if (state.savePromise) {
+    await state.savePromise;
+  }
+  if (state.dirty && state.formRefs && state.selectedProject) {
+    return saveCurrentProject({ manual: false });
+  }
+  return true;
 }
 
 function openCreateProjectModal(onCreated) {
@@ -201,63 +496,114 @@ function openCreateProjectModal(onCreated) {
     className: "pm-textarea",
     placeholder: "请输入项目说明信息（可选）",
   });
-  const errBox = el("div", { className: "pm-empty", style: "display:none;color:#fca5a5;padding:4px 0;text-align:left;" });
+  const errBox = el("div", { className: "pm-inline-error", style: "display:none;" });
+  let submitting = false;
+  let unregisterModal = null;
 
-  const close = () => overlay.remove();
+  const close = () => {
+    if (submitting) return;
+    unregisterModal?.();
+    overlay.remove();
+  };
+
+  const submitBtn = el("button", {
+    className: "pm-btn pm-btn-primary",
+    textContent: "确定创建",
+  });
+
+  const showError = (msg) => {
+    errBox.textContent = msg;
+    errBox.style.display = msg ? "block" : "none";
+  };
+
+  nameInput.addEventListener("input", () => {
+    const val = nameInput.value;
+    showError(val.trim() ? validateProjectNameClient(val) : "");
+  });
 
   const submit = async () => {
+    if (submitting) return;
     const name = nameInput.value.trim();
     const description = descInput.value.trim();
-    if (!name) {
-      errBox.style.display = "block";
-      errBox.textContent = "项目名不能为空";
+    const localErr = validateProjectNameClient(name);
+    if (localErr) {
+      showError(localErr);
       nameInput.focus();
       return;
     }
-    const res = await apiRequest("/projects", {
-      method: "POST",
-      body: JSON.stringify({ name, description }),
-    });
-    if (!res.ok) {
-      errBox.style.display = "block";
-      errBox.textContent = res.data?.error || "创建项目失败";
-      return;
-    }
-    close();
-    if (typeof onCreated === "function") {
-      await onCreated(res.data.project);
+
+    submitting = true;
+    submitBtn.disabled = true;
+    submitBtn.textContent = "创建中...";
+    showError("");
+
+    try {
+      const res = await apiRequest("/projects", {
+        method: "POST",
+        body: JSON.stringify({ name, description }),
+      });
+      if (!res.ok) {
+        showError(res.data?.error || "创建项目失败");
+        return;
+      }
+      submitting = false;
+      close();
+      if (typeof onCreated === "function") {
+        await onCreated(res.data.project);
+      }
+    } finally {
+      submitting = false;
+      if (overlay.isConnected) {
+        submitBtn.disabled = false;
+        submitBtn.textContent = "确定创建";
+      }
     }
   };
 
-  const overlay = el("div", { className: "pm-overlay", style: "z-index:10010;" }, [
-    el("div", { className: "pm-modal pm-modal-sm" }, [
-      el("div", { className: "pm-modal-header" }, [
-        el("div", { className: "pm-modal-title", textContent: "创建项目" }),
-        el("button", { className: "pm-close-btn", textContent: "×", onClick: close }),
-      ]),
-      el("div", { className: "pm-dialog-body" }, [
-        el("div", { className: "pm-field" }, [
-          el("label", { className: "pm-label", textContent: "项目名" }),
-          nameInput,
+  submitBtn.addEventListener("click", submit);
+
+  const overlay = el(
+    "div",
+    {
+      className: "pm-overlay",
+      style: "z-index:10010;",
+      onClick: (e) => {
+        if (e.target === overlay) close();
+      },
+    },
+    [
+      el("div", { className: "pm-modal pm-modal-sm" }, [
+        el("div", { className: "pm-modal-header" }, [
+          el("div", { className: "pm-modal-title", textContent: "创建项目" }),
+          el("button", { className: "pm-close-btn", textContent: "×", onClick: close }),
         ]),
-        el("div", { className: "pm-field" }, [
-          el("label", { className: "pm-label", textContent: "说明信息" }),
-          descInput,
+        el("div", { className: "pm-dialog-body" }, [
+          el("div", { className: "pm-field" }, [
+            el("label", { className: "pm-label", textContent: "项目名" }),
+            nameInput,
+          ]),
+          el("div", { className: "pm-field" }, [
+            el("label", { className: "pm-label", textContent: "说明信息" }),
+            descInput,
+          ]),
+          errBox,
         ]),
-        errBox,
+        el("div", { className: "pm-dialog-footer" }, [
+          el("button", { className: "pm-btn", textContent: "取消", onClick: close }),
+          submitBtn,
+        ]),
       ]),
-      el("div", { className: "pm-dialog-footer" }, [
-        el("button", { className: "pm-btn", textContent: "取消", onClick: close }),
-        el("button", { className: "pm-btn pm-btn-primary", textContent: "确定创建", onClick: submit }),
-      ]),
-    ]),
-  ]);
+    ]
+  );
 
   nameInput.addEventListener("keydown", (e) => {
-    if (e.key === "Enter") submit();
-    if (e.key === "Escape") close();
+    if (e.key === "Enter") {
+      e.preventDefault();
+      submit();
+    }
   });
 
+  unregisterModal = registerModal(close);
   document.body.appendChild(overlay);
   nameInput.focus();
 }
@@ -269,67 +615,270 @@ function openCopyProjectModal(sourceName, onCopied) {
     value: `${sourceName}_copy`,
     placeholder: "请输入新项目名",
   });
-  const errBox = el("div", { style: "display:none;color:#fca5a5;font-size:12px;" });
-  const close = () => overlay.remove();
+  const errBox = el("div", { className: "pm-inline-error", style: "display:none;" });
+  let submitting = false;
+  let unregisterModal = null;
+
+  const close = () => {
+    if (submitting) return;
+    unregisterModal?.();
+    overlay.remove();
+  };
+
+  const submitBtn = el("button", {
+    className: "pm-btn pm-btn-primary",
+    textContent: "确认复制",
+  });
+
+  const showError = (msg) => {
+    errBox.textContent = msg;
+    errBox.style.display = msg ? "block" : "none";
+  };
+
+  newNameInput.addEventListener("input", () => {
+    const val = newNameInput.value;
+    showError(val.trim() ? validateProjectNameClient(val) : "");
+  });
 
   const submit = async () => {
+    if (submitting) return;
     const newName = newNameInput.value.trim();
-    if (!newName) {
-      errBox.style.display = "block";
-      errBox.textContent = "新项目名不能为空";
+    const localErr = validateProjectNameClient(newName);
+    if (localErr) {
+      showError(localErr);
+      newNameInput.focus();
       return;
     }
-    const res = await apiRequest(`/projects/${encodeURIComponent(sourceName)}/copy`, {
-      method: "POST",
-      body: JSON.stringify({ new_name: newName }),
-    });
-    if (!res.ok) {
-      errBox.style.display = "block";
-      errBox.textContent = res.data?.error || "复制项目失败";
-      return;
-    }
-    close();
-    if (typeof onCopied === "function") {
-      await onCopied(res.data.project);
+
+    submitting = true;
+    submitBtn.disabled = true;
+    submitBtn.textContent = "复制中...";
+    showError("");
+
+    try {
+      await flushPendingSave();
+      const res = await apiRequest(`/projects/${encodeURIComponent(sourceName)}/copy`, {
+        method: "POST",
+        body: JSON.stringify({ new_name: newName }),
+      });
+      if (!res.ok) {
+        showError(res.data?.error || "复制项目失败");
+        return;
+      }
+      submitting = false;
+      close();
+      if (typeof onCopied === "function") {
+        await onCopied(res.data.project);
+      }
+    } finally {
+      submitting = false;
+      if (overlay.isConnected) {
+        submitBtn.disabled = false;
+        submitBtn.textContent = "确认复制";
+      }
     }
   };
 
-  const overlay = el("div", { className: "pm-overlay", style: "z-index:10010;" }, [
-    el("div", { className: "pm-modal pm-modal-sm" }, [
-      el("div", { className: "pm-modal-header" }, [
-        el("div", { className: "pm-modal-title", textContent: `复制项目：${sourceName}` }),
-        el("button", { className: "pm-close-btn", textContent: "×", onClick: close }),
-      ]),
-      el("div", { className: "pm-dialog-body" }, [
-        el("div", {
-          style: "font-size:12px;color:#9ca3af;",
-          textContent: "仅复制项目配置（说明信息、正面提示词、负面提示词），不复制任何图片。",
-        }),
-        el("div", { className: "pm-field" }, [
-          el("label", { className: "pm-label", textContent: "新项目名" }),
-          newNameInput,
+  submitBtn.addEventListener("click", submit);
+
+  const overlay = el(
+    "div",
+    {
+      className: "pm-overlay",
+      style: "z-index:10010;",
+      onClick: (e) => {
+        if (e.target === overlay) close();
+      },
+    },
+    [
+      el("div", { className: "pm-modal pm-modal-sm" }, [
+        el("div", { className: "pm-modal-header" }, [
+          el("div", { className: "pm-modal-title", textContent: `复制项目：${sourceName}` }),
+          el("button", { className: "pm-close-btn", textContent: "×", onClick: close }),
         ]),
-        errBox,
+        el("div", { className: "pm-dialog-body" }, [
+          el("div", {
+            className: "pm-hint",
+            textContent: "仅复制项目配置文件（说明信息、正面提示词、负面提示词等），不复制图片。",
+          }),
+          el("div", { className: "pm-field" }, [
+            el("label", { className: "pm-label", textContent: "新项目名" }),
+            newNameInput,
+          ]),
+          errBox,
+        ]),
+        el("div", { className: "pm-dialog-footer" }, [
+          el("button", { className: "pm-btn", textContent: "取消", onClick: close }),
+          submitBtn,
+        ]),
       ]),
-      el("div", { className: "pm-dialog-footer" }, [
-        el("button", { className: "pm-btn", textContent: "取消", onClick: close }),
-        el("button", { className: "pm-btn pm-btn-primary", textContent: "确认复制", onClick: submit }),
-      ]),
-    ]),
-  ]);
+    ]
+  );
 
   newNameInput.addEventListener("keydown", (e) => {
-    if (e.key === "Enter") submit();
-    if (e.key === "Escape") close();
+    if (e.key === "Enter") {
+      e.preventDefault();
+      submit();
+    }
   });
 
+  unregisterModal = registerModal(close);
   document.body.appendChild(overlay);
   newNameInput.focus();
   newNameInput.select();
 }
 
-function openImageLightbox(image) {
-  const close = () => overlay.remove();
+function openDeleteWarningModal(projectName, count, previewFiles) {
+  return new Promise((resolve) => {
+    let settled = false;
+    let unregisterModal = null;
+
+    const finish = (confirmed) => {
+      if (settled) return;
+      settled = true;
+      unregisterModal?.();
+      overlay.remove();
+      resolve(confirmed);
+    };
+
+    const previewItems = (previewFiles || []).map((name) =>
+      el("li", { className: "pm-file-preview-item", textContent: name })
+    );
+    if (count > previewItems.length) {
+      previewItems.push(
+        el("li", {
+          className: "pm-file-preview-more",
+          textContent: `... 等共 ${count} 个文件/子目录`,
+        })
+      );
+    }
+
+    const overlay = el(
+      "div",
+      {
+        className: "pm-overlay",
+        style: "z-index:10015;",
+        onClick: (e) => {
+          if (e.target === overlay) finish(false);
+        },
+      },
+      [
+        el("div", { className: "pm-modal pm-modal-sm" }, [
+          el("div", { className: "pm-modal-header" }, [
+            el("div", { className: "pm-modal-title", textContent: "删除确认告警" }),
+            el("button", {
+              className: "pm-close-btn",
+              textContent: "×",
+              onClick: () => finish(false),
+            }),
+          ]),
+          el("div", { className: "pm-dialog-body" }, [
+            el("div", { className: "pm-warning-box" }, [
+              el("div", {
+                className: "pm-warning-title",
+                textContent: `项目「${projectName}」目录中除配置文件外还存在 ${count} 个文件/子目录`,
+              }),
+              el("div", {
+                className: "pm-warning-desc",
+                textContent: "继续删除将永久移除整个项目目录及其中所有文件，此操作无法撤销。",
+              }),
+            ]),
+            previewItems.length > 0
+              ? el("ul", { className: "pm-file-preview-list" }, previewItems)
+              : null,
+          ]),
+          el("div", { className: "pm-dialog-footer" }, [
+            el("button", {
+              className: "pm-btn",
+              textContent: "取消",
+              onClick: () => finish(false),
+            }),
+            el("button", {
+              className: "pm-btn pm-btn-danger",
+              textContent: "确认彻底删除",
+              onClick: () => finish(true),
+            }),
+          ]),
+        ]),
+      ]
+    );
+
+    unregisterModal = registerModal(() => finish(false));
+    document.body.appendChild(overlay);
+  });
+}
+
+function openImageLightbox(images, startIndex = 0) {
+  if (!Array.isArray(images) || images.length === 0) return;
+  let index = Math.max(0, Math.min(startIndex, images.length - 1));
+  let unregisterModal = null;
+
+  const titleEl = el("div", { className: "pm-modal-title" });
+  const openLinkEl = el("a", {
+    className: "pm-btn pm-btn-sm",
+    target: "_blank",
+    rel: "noopener noreferrer",
+    textContent: "新标签页打开",
+    style: "text-decoration:none;",
+  });
+  const imgEl = el("img", { className: "pm-lightbox-img" });
+  const metaEl = el("div", { className: "pm-lightbox-meta" });
+  const prevBtn = el("button", {
+    className: "pm-btn pm-lightbox-nav",
+    textContent: "‹",
+    title: "上一张 (←)",
+  });
+  const nextBtn = el("button", {
+    className: "pm-btn pm-lightbox-nav",
+    textContent: "›",
+    title: "下一张 (→)",
+  });
+
+  const renderCurrent = () => {
+    const img = images[index];
+    const fullUrl = buildApiUrl(img.url);
+    titleEl.textContent = `${img.filename} (${index + 1} / ${images.length})`;
+    openLinkEl.href = fullUrl;
+    imgEl.src = fullUrl;
+    imgEl.alt = img.filename;
+
+    const metaParts = [];
+    const sizeText = formatFileSize(img.size);
+    if (sizeText) metaParts.push(`大小：${sizeText}`);
+    const timeText = formatDateTime(img.modified_at);
+    if (timeText) metaParts.push(`修改时间：${timeText}`);
+    metaEl.textContent = metaParts.join(" · ");
+
+    const multi = images.length > 1;
+    prevBtn.style.display = multi ? "inline-flex" : "none";
+    nextBtn.style.display = multi ? "inline-flex" : "none";
+  };
+
+  const step = (delta) => {
+    if (images.length <= 1) return;
+    index = (index + delta + images.length) % images.length;
+    renderCurrent();
+  };
+
+  prevBtn.addEventListener("click", () => step(-1));
+  nextBtn.addEventListener("click", () => step(1));
+
+  const onKeydown = (e) => {
+    if (e.key === "ArrowLeft") {
+      e.preventDefault();
+      step(-1);
+    } else if (e.key === "ArrowRight") {
+      e.preventDefault();
+      step(1);
+    }
+  };
+
+  const close = () => {
+    document.removeEventListener("keydown", onKeydown);
+    unregisterModal?.();
+    overlay.remove();
+  };
+
   const overlay = el(
     "div",
     {
@@ -340,31 +889,34 @@ function openImageLightbox(image) {
       },
     },
     [
-      el("div", { className: "pm-modal", style: "width:auto;height:auto;max-width:92vw;max-height:92vh;" }, [
+      el("div", { className: "pm-modal pm-lightbox-modal" }, [
         el("div", { className: "pm-modal-header" }, [
-          el("div", { className: "pm-modal-title", textContent: image.filename }),
+          titleEl,
           el("div", { style: "display:flex;gap:8px;align-items:center;" }, [
-            el("a", {
-              className: "pm-btn pm-btn-sm",
-              href: image.url,
-              target: "_blank",
-              rel: "noopener noreferrer",
-              textContent: "新标签页打开",
-              style: "text-decoration:none;",
-            }),
+            openLinkEl,
             el("button", { className: "pm-close-btn", textContent: "×", onClick: close }),
           ]),
         ]),
         el("div", { className: "pm-lightbox-body" }, [
-          el("img", { className: "pm-lightbox-img", src: image.url, alt: image.filename }),
+          el("div", { className: "pm-lightbox-stage" }, [prevBtn, imgEl, nextBtn]),
+          metaEl,
         ]),
       ]),
     ]
   );
+
+  renderCurrent();
+  document.addEventListener("keydown", onKeydown);
+  unregisterModal = registerModal(close);
   document.body.appendChild(overlay);
 }
 
 async function deleteProjectWithConfirm(projectName, refreshCallback) {
+  if (state.selectedName === projectName) {
+    clearSaveTimer();
+    state.dirty = false;
+  }
+
   const firstTry = await apiRequest(`/projects/${encodeURIComponent(projectName)}?force=false`, {
     method: "DELETE",
   });
@@ -376,6 +928,7 @@ async function deleteProjectWithConfirm(projectName, refreshCallback) {
       state.selectedName = "";
       state.selectedProject = null;
       state.images = [];
+      state.formRefs = null;
     }
     await refreshCallback();
     return;
@@ -383,13 +936,9 @@ async function deleteProjectWithConfirm(projectName, refreshCallback) {
 
   if (firstTry.data?.needs_confirmation) {
     const count = firstTry.data.extra_files_count || 0;
-    const preview = (firstTry.data.extra_files_preview || []).join("、");
-    const msg =
-      `项目「${projectName}」目录中除配置文件外还包含 ${count} 个文件/目录` +
-      (preview ? `（如：${preview}）` : "") +
-      `。\n\n确定要彻底删除整个项目目录吗？此操作无法撤销。`;
-
-    if (!window.confirm(msg)) {
+    const preview = firstTry.data.extra_files_preview || [];
+    const confirmed = await openDeleteWarningModal(projectName, count, preview);
+    if (!confirmed) {
       setStatus("已取消删除", "info");
       return;
     }
@@ -408,6 +957,7 @@ async function deleteProjectWithConfirm(projectName, refreshCallback) {
       state.selectedName = "";
       state.selectedProject = null;
       state.images = [];
+      state.formRefs = null;
     }
     await refreshCallback();
     return;
@@ -427,30 +977,36 @@ async function loadProjects() {
 }
 
 async function selectProject(name) {
+  if (state.selectedName && state.selectedName !== name) {
+    await flushPendingSave();
+  }
   state.selectedName = name;
+  renderProjectList();
+
   const detailRes = await apiRequest(`/projects/${encodeURIComponent(name)}`);
   if (!detailRes.ok) {
     setStatus(detailRes.data?.error || "加载项目详情失败", "error");
     return;
   }
+  if (state.selectedName !== name) return;
+
   state.selectedProject = detailRes.data.project;
+  state.dirty = false;
   syncProjectToNode(state.selectedProject);
 
   const imgRes = await apiRequest(`/projects/${encodeURIComponent(name)}/images`);
+  if (state.selectedName !== name) return;
+
   state.images = imgRes.ok ? imgRes.data.images || [] : [];
-  renderManagerModal();
+  renderProjectList();
+  renderProjectDetails();
   setStatus(`已选中项目：${name}（共 ${state.images.length} 张图片）`, "info");
 }
 
-function renderManagerModal() {
-  const overlay = state.overlayEl;
-  if (!overlay) return;
+function renderProjectList() {
+  const listEl = state.overlayEl?.querySelector(".pm-list");
+  if (!listEl) return;
 
-  const listEl = overlay.querySelector(".pm-list");
-  const detailsEl = overlay.querySelector(".pm-details");
-  if (!listEl || !detailsEl) return;
-
-  // Render project list
   listEl.innerHTML = "";
   const query = state.searchQuery.trim().toLowerCase();
   const filtered = query
@@ -465,47 +1021,104 @@ function renderManagerModal() {
     listEl.appendChild(
       el("div", {
         className: "pm-empty",
-        textContent: state.projects.length === 0 ? "暂无项目，点击上方「创建项目」开始" : "未找到匹配的项目",
+        textContent:
+          state.projects.length === 0
+            ? "暂无项目，点击上方「创建项目」开始"
+            : "未找到匹配的项目",
       })
     );
-  } else {
-    for (const proj of filtered) {
-      const isActive = proj.name === state.selectedName;
-      const item = el(
-        "div",
-        {
-          className: `pm-list-item${isActive ? " active" : ""}`,
-          onClick: () => selectProject(proj.name),
-        },
-        [
-          el("div", { className: "pm-list-item-info" }, [
-            el("div", { className: "pm-list-item-name", textContent: proj.name }),
-            el("div", {
-              className: "pm-list-item-meta",
-              textContent: `${proj.image_count ?? 0} 张图片${proj.description ? ` · ${proj.description}` : ""}`,
-            }),
-          ]),
-          el("button", {
-            className: "pm-btn pm-btn-danger pm-btn-sm",
-            textContent: "删除",
-            onClick: (e) => {
-              e.stopPropagation();
-              deleteProjectWithConfirm(proj.name, async () => {
-                await loadProjects();
-                renderManagerModal();
-              });
-            },
-          }),
-        ]
-      );
-      listEl.appendChild(item);
-    }
+    return;
   }
 
-  // Render project details
+  for (const proj of filtered) {
+    const isActive = proj.name === state.selectedName;
+    const item = el(
+      "div",
+      {
+        className: `pm-list-item${isActive ? " active" : ""}`,
+        onClick: () => selectProject(proj.name),
+      },
+      [
+        el("div", { className: "pm-list-item-info" }, [
+          el("div", { className: "pm-list-item-name", textContent: proj.name }),
+          el("div", {
+            className: "pm-list-item-meta",
+            textContent: `${proj.image_count ?? 0} 张图片${
+              proj.description ? ` · ${proj.description}` : ""
+            }`,
+          }),
+        ]),
+        el("button", {
+          className: "pm-btn pm-btn-danger pm-btn-sm",
+          textContent: "删除",
+          onClick: (e) => {
+            e.stopPropagation();
+            deleteProjectWithConfirm(proj.name, async () => {
+              await loadProjects();
+              renderProjectList();
+              if (!state.selectedProject) {
+                renderProjectDetails();
+              }
+            });
+          },
+        }),
+      ]
+    );
+    listEl.appendChild(item);
+  }
+}
+
+function renderImageGrid() {
+  const detailsEl = state.overlayEl?.querySelector(".pm-details");
+  if (!detailsEl) return;
+  const countEl = detailsEl.querySelector(".pm-images-count");
+  const bodyEl = detailsEl.querySelector(".pm-images-body");
+  if (!bodyEl) return;
+
+  if (countEl) {
+    countEl.textContent = `图片列表 (${state.images.length})`;
+  }
+
+  bodyEl.innerHTML = "";
+  if (state.images.length === 0) {
+    bodyEl.appendChild(el("div", { className: "pm-empty", textContent: "该目录中暂无图片文件。" }));
+    return;
+  }
+
+  const grid = el(
+    "div",
+    { className: "pm-image-grid" },
+    state.images.map((img, idx) =>
+      el(
+        "div",
+        {
+          className: "pm-thumb-card",
+          title: `${img.filename}${img.size ? ` (${formatFileSize(img.size)})` : ""}`,
+          onClick: () => openImageLightbox(state.images, idx),
+        },
+        [
+          el("img", {
+            className: "pm-thumb-img",
+            src: buildApiUrl(img.thumb_url || img.url),
+            alt: img.filename,
+            loading: "lazy",
+          }),
+          el("div", { className: "pm-thumb-name", textContent: img.filename }),
+        ]
+      )
+    )
+  );
+  bodyEl.appendChild(grid);
+}
+
+function renderProjectDetails() {
+  const detailsEl = state.overlayEl?.querySelector(".pm-details");
+  if (!detailsEl) return;
+
   detailsEl.innerHTML = "";
   const proj = state.selectedProject;
   if (!proj) {
+    state.formRefs = null;
     detailsEl.appendChild(
       el("div", {
         className: "pm-empty",
@@ -514,6 +1127,16 @@ function renderManagerModal() {
     );
     return;
   }
+
+  const saveBadge = el("span", {
+    className: "pm-save-badge pm-save-saved",
+    textContent: "已保存",
+  });
+  const saveBtn = el("button", {
+    className: "pm-btn pm-btn-primary",
+    textContent: "保存配置",
+    onClick: () => saveCurrentProject({ manual: true }),
+  });
 
   const descInput = el("input", {
     className: "pm-input",
@@ -533,24 +1156,22 @@ function renderManagerModal() {
   });
   negInput.value = proj.negative_prompt || "";
 
-  const saveChanges = async () => {
-    const res = await apiRequest(`/projects/${encodeURIComponent(proj.name)}`, {
-      method: "PUT",
-      body: JSON.stringify({
-        description: descInput.value,
-        positive_prompt: posInput.value,
-        negative_prompt: negInput.value,
-      }),
+  for (const field of [descInput, posInput, negInput]) {
+    field.addEventListener("input", () => scheduleAutoSave());
+    field.addEventListener("blur", () => {
+      if (state.dirty) {
+        flushPendingSave();
+      }
     });
-    if (!res.ok) {
-      setStatus(res.data?.error || "保存失败", "error");
-      return;
-    }
-    state.selectedProject = res.data.project;
-    syncProjectToNode(state.selectedProject);
-    await loadProjects();
-    renderManagerModal();
-    setStatus(`已保存项目配置：${proj.name}`, "success");
+  }
+
+  state.formRefs = {
+    projectName: proj.name,
+    descInput,
+    posInput,
+    negInput,
+    saveBadge,
+    saveBtn,
   };
 
   const openDir = async () => {
@@ -558,55 +1179,39 @@ function renderManagerModal() {
       method: "POST",
     });
     if (!res.ok) {
-      setStatus(res.data?.error || "打开目录失败", "error");
+      setStatus(res.data?.error || "打开目录失败", "error", {
+        copyPath: res.data?.path || proj.output_dir || "",
+      });
       return;
     }
     setStatus(`已请求打开目录：${res.data.path || proj.output_dir}`, "success");
   };
 
   const refreshImages = async () => {
-    const res = await apiRequest(`/projects/${encodeURIComponent(proj.name)}/images`);
+    const targetName = proj.name;
+    const [res] = await Promise.all([
+      apiRequest(`/projects/${encodeURIComponent(targetName)}/images`),
+      loadProjects(),
+    ]);
+    if (state.selectedName !== targetName) return;
     if (!res.ok) {
       setStatus(res.data?.error || "刷新图片列表失败", "error");
       return;
     }
     state.images = res.data.images || [];
-    renderManagerModal();
+    renderImageGrid();
+    renderProjectList();
     setStatus(`已刷新图片列表（共 ${state.images.length} 张）`, "info");
   };
 
-  const imageGrid =
-    state.images.length === 0
-      ? el("div", { className: "pm-empty", textContent: "该目录中暂无图片文件。" })
-      : el(
-          "div",
-          { className: "pm-image-grid" },
-          state.images.map((img) =>
-            el(
-              "div",
-              {
-                className: "pm-thumb-card",
-                title: img.filename,
-                onClick: () => openImageLightbox(img),
-              },
-              [
-                el("img", {
-                  className: "pm-thumb-img",
-                  src: img.url,
-                  alt: img.filename,
-                  loading: "lazy",
-                }),
-                el("div", { className: "pm-thumb-name", textContent: img.filename }),
-              ]
-            )
-          )
-        );
-
   detailsEl.appendChild(
     el("div", { className: "pm-details-header" }, [
-      el("div", { className: "pm-details-title", textContent: proj.name }),
+      el("div", { className: "pm-details-title-group" }, [
+        el("div", { className: "pm-details-title", textContent: proj.name }),
+        saveBadge,
+      ]),
       el("div", { className: "pm-details-actions" }, [
-        el("button", { className: "pm-btn pm-btn-primary", textContent: "保存配置", onClick: saveChanges }),
+        saveBtn,
         el("button", {
           className: "pm-btn",
           textContent: "复制项目",
@@ -624,7 +1229,8 @@ function renderManagerModal() {
           onClick: () =>
             deleteProjectWithConfirm(proj.name, async () => {
               await loadProjects();
-              renderManagerModal();
+              renderProjectList();
+              renderProjectDetails();
             }),
         }),
       ]),
@@ -655,20 +1261,26 @@ function renderManagerModal() {
   detailsEl.appendChild(
     el("div", { className: "pm-images-section" }, [
       el("div", { className: "pm-images-header" }, [
-        el("div", { className: "pm-label", textContent: `图片列表 (${state.images.length})` }),
+        el("div", {
+          className: "pm-label pm-images-count",
+          textContent: `图片列表 (${state.images.length})`,
+        }),
         el("button", { className: "pm-btn pm-btn-sm", textContent: "刷新图片", onClick: refreshImages }),
       ]),
-      imageGrid,
+      el("div", { className: "pm-images-body" }),
     ])
   );
+
+  renderImageGrid();
 }
 
 async function openManagerModal(node = null) {
   injectStylesheet();
-  if (node) {
-    state.activeNode = node;
-    const nodeName = String(getWidget(node, "项目名")?.value || "").trim();
-    const interceptWidget = getWidget(node, "拦截存储目录");
+  const targetNode = node || resolveTargetNode();
+  if (targetNode) {
+    state.activeNode = targetNode;
+    const nodeName = String(getWidget(targetNode, "项目名")?.value || "").trim();
+    const interceptWidget = getWidget(targetNode, "拦截存储目录");
     if (interceptWidget) {
       state.interceptSaveDir = Boolean(interceptWidget.value);
     }
@@ -678,28 +1290,35 @@ async function openManagerModal(node = null) {
   }
 
   if (state.overlayEl) {
+    await flushPendingSave();
     state.overlayEl.remove();
+    state.overlayEl = null;
   }
 
-  const close = () => {
+  let unregisterModal = null;
+  const close = async () => {
+    await flushPendingSave();
+    unregisterModal?.();
     state.overlayEl?.remove();
     state.overlayEl = null;
+    state.formRefs = null;
   };
 
-  const interceptCheckbox = el("input", {
-    type: "checkbox",
-    ...(state.interceptSaveDir ? { checked: "checked" } : {}),
-  });
+  const hasNodeInGraph = getManagerNodes().length > 0;
+  const interceptCheckbox = el("input", { type: "checkbox" });
   interceptCheckbox.checked = state.interceptSaveDir;
   interceptCheckbox.addEventListener("change", () => {
     state.interceptSaveDir = interceptCheckbox.checked;
-    if (state.activeNode) {
-      setWidgetValue(state.activeNode, "拦截存储目录", state.interceptSaveDir);
-      state.activeNode.setDirtyCanvas?.(true, true);
+    const currentNode = resolveTargetNode();
+    if (currentNode) {
+      setWidgetValue(currentNode, "拦截存储目录", state.interceptSaveDir);
+      currentNode.setDirtyCanvas?.(true, true);
     }
     setStatus(
       state.interceptSaveDir
-        ? "已开启「拦截存储目录」：保存节点会自动添加项目前缀"
+        ? currentNode
+          ? "已开启「拦截存储目录」：提交时自动为输出节点补上项目前缀"
+          : "已开启「拦截存储目录」（需画布存在项目管理节点才会生效）"
         : "已关闭「拦截存储目录」",
       "info"
     );
@@ -712,7 +1331,7 @@ async function openManagerModal(node = null) {
     placeholder: "搜索项目...",
     onInput: (e) => {
       state.searchQuery = e.target.value;
-      renderManagerModal();
+      renderProjectList();
     },
   });
 
@@ -749,16 +1368,27 @@ async function openManagerModal(node = null) {
                   textContent: "刷新",
                   onClick: async () => {
                     await loadProjects();
-                    renderManagerModal();
+                    renderProjectList();
                     setStatus("项目列表已刷新", "info");
                   },
                 }),
               ]),
               searchInput,
-              el("label", { className: "pm-toggle-row" }, [
+              el("label", {
+                className: "pm-toggle-row",
+                title: hasNodeInGraph
+                  ? "开启后提交时自动为输出节点补全 '{项目名}/' 前缀"
+                  : "需画布中存在「项目管理」节点时生效",
+              }, [
                 el("span", { textContent: "拦截存储目录" }),
                 interceptCheckbox,
               ]),
+              !hasNodeInGraph
+                ? el("div", {
+                    className: "pm-hint",
+                    textContent: "提示：当前画布未添加「项目管理」节点，提交时不会拦截目录。",
+                  })
+                : null,
             ]),
             el("div", { className: "pm-list" }),
           ]),
@@ -770,15 +1400,71 @@ async function openManagerModal(node = null) {
   );
 
   state.overlayEl = overlay;
+  unregisterModal = registerModal(close);
   document.body.appendChild(overlay);
+  setStatus(state.statusText, state.statusType);
 
   await loadProjects();
+  renderProjectList();
   if (state.selectedName && state.projects.some((p) => p.name === state.selectedName)) {
     await selectProject(state.selectedName);
   } else {
     state.selectedProject = null;
     state.images = [];
-    renderManagerModal();
+    renderProjectDetails();
+  }
+}
+
+function attachGlobalMenuButton() {
+  if (document.getElementById("pm-global-menu-btn")) return;
+
+  // Modern ComfyUI top menu bar
+  const settingsGroup = app.menu?.settingsGroup?.element;
+  if (settingsGroup) {
+    const btn = el("button", {
+      id: "pm-global-menu-btn",
+      className: "comfyui-button pm-menu-trigger",
+      textContent: "项目管理",
+      title: "打开项目管理面板",
+      onClick: () => openManagerModal(),
+    });
+    settingsGroup.before(btn);
+    return;
+  }
+
+  // Legacy ComfyUI sidebar menu fallback
+  const legacyMenu = document.querySelector(".comfy-menu");
+  if (legacyMenu) {
+    const btn = el("button", {
+      id: "pm-global-menu-btn",
+      textContent: "项目管理",
+      onClick: () => openManagerModal(),
+    });
+    legacyMenu.appendChild(btn);
+  }
+}
+
+function bindNodeWidgetSync(node) {
+  const interceptWidget = getWidget(node, "拦截存储目录");
+  if (interceptWidget && !interceptWidget.__pmBound) {
+    interceptWidget.__pmBound = true;
+    const origCb = interceptWidget.callback;
+    interceptWidget.callback = function (val) {
+      state.activeNode = node;
+      state.interceptSaveDir = Boolean(val);
+      return origCb?.apply(this, arguments);
+    };
+  }
+
+  const nameWidget = getWidget(node, "项目名");
+  if (nameWidget && !nameWidget.__pmBound) {
+    nameWidget.__pmBound = true;
+    const origCb = nameWidget.callback;
+    nameWidget.callback = function (val) {
+      state.activeNode = node;
+      state.selectedName = String(val || "").trim();
+      return origCb?.apply(this, arguments);
+    };
   }
 }
 
@@ -787,6 +1473,8 @@ app.registerExtension({
   async setup() {
     injectStylesheet();
     installQueueInterceptor();
+    installExecutedListener();
+    attachGlobalMenuButton();
   },
   async beforeRegisterNodeDef(nodeType, nodeData) {
     if (nodeData.name !== NODE_TYPE) return;
@@ -796,6 +1484,8 @@ app.registerExtension({
       const result = onNodeCreated?.apply(this, arguments);
 
       injectStylesheet();
+      bindNodeWidgetSync(this);
+
       const bar = el("div", { className: "pm-node-bar" }, [
         el("div", { className: "pm-node-bar-row" }, [
           el("button", {
@@ -825,6 +1515,13 @@ app.registerExtension({
       });
 
       this.setSize([Math.max(this.size[0] || 300, 320), Math.max(this.size[1] || 280, 320)]);
+      return result;
+    };
+
+    const onConfigure = nodeType.prototype.onConfigure;
+    nodeType.prototype.onConfigure = function () {
+      const result = onConfigure?.apply(this, arguments);
+      bindNodeWidgetSync(this);
       return result;
     };
   },

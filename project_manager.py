@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
+import io
 import json
 import mimetypes
 import os
@@ -30,6 +31,9 @@ _WINDOWS_RESERVED_NAMES = frozenset(
     }
 )
 MAX_PROJECT_NAME_LENGTH = 120
+DEFAULT_THUMBNAIL_SIZE = 320
+MIN_THUMBNAIL_SIZE = 64
+MAX_THUMBNAIL_SIZE = 1024
 
 
 class ProjectManagerError(Exception):
@@ -77,6 +81,19 @@ class ConfirmationRequiredError(ProjectManagerError):
 
 def _now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
+
+
+def _is_wsl() -> bool:
+    """Detect Windows Subsystem for Linux."""
+    if not sys.platform.startswith("linux"):
+        return False
+    if os.environ.get("WSL_DISTRO_NAME") or os.environ.get("WSL_INTEROP"):
+        return True
+    try:
+        version_text = Path("/proc/version").read_text(encoding="utf-8", errors="ignore")
+        return "microsoft" in version_text.lower()
+    except OSError:
+        return False
 
 
 def validate_project_name(name: str) -> str:
@@ -128,13 +145,35 @@ def validate_filename(filename: str) -> str:
     return cleaned
 
 
+def validate_relative_image_path(rel_path: str) -> str:
+    """Validate a relative POSIX path to an image inside a project directory."""
+    if not isinstance(rel_path, str):
+        raise ValidationError("图片路径必须是字符串")
+
+    cleaned = rel_path.strip().replace("\\", "/")
+    if not cleaned or "\x00" in cleaned:
+        raise ValidationError("非法图片路径")
+
+    if cleaned.startswith("/") or cleaned.endswith("/"):
+        raise ValidationError("非法图片路径")
+
+    parts = cleaned.split("/")
+    if any(part in {"", ".", ".."} for part in parts):
+        raise ValidationError("非法图片路径")
+
+    if ":" in parts[0]:
+        raise ValidationError("非法图片路径")
+
+    return "/".join(parts)
+
+
 def apply_project_prefix(filename_prefix: str, project_name: str) -> str:
-    """Prepend '{project_name}/' to filename_prefix if not already present."""
+    """Prepend '{project_name}/' to filename_prefix if not already prefixed with '{project_name}/'."""
     safe_name = validate_project_name(project_name)
     normalized = (filename_prefix or "").replace("\\", "/").lstrip("/")
     target_prefix = f"{safe_name}/"
 
-    if normalized == safe_name or normalized.startswith(target_prefix):
+    if normalized.startswith(target_prefix):
         return normalized
 
     if not normalized:
@@ -168,6 +207,41 @@ def apply_project_prefix_to_prompt(prompt: dict[str, Any], project_name: str) ->
     return modified
 
 
+def generate_thumbnail(
+    image_path: Path, max_size: int = DEFAULT_THUMBNAIL_SIZE
+) -> tuple[bytes, str] | None:
+    """Generate a lightweight thumbnail using Pillow if available.
+
+    Returns (bytes, content_type) or None when Pillow is unavailable or decoding fails.
+    """
+    try:
+        from PIL import Image, ImageOps  # type: ignore[import-not-found]
+    except ImportError:
+        return None
+
+    clamped = max(MIN_THUMBNAIL_SIZE, min(MAX_THUMBNAIL_SIZE, int(max_size)))
+    resampling = getattr(Image, "Resampling", Image).LANCZOS
+
+    try:
+        with Image.open(image_path) as raw_img:
+            img = ImageOps.exif_transpose(raw_img)
+            img.thumbnail((clamped, clamped), resampling)
+
+            buf = io.BytesIO()
+            try:
+                if img.mode not in ("RGB", "RGBA"):
+                    img = img.convert("RGBA" if "A" in img.getbands() else "RGB")
+                img.save(buf, format="WEBP", quality=82, method=4)
+                return buf.getvalue(), "image/webp"
+            except Exception:
+                buf = io.BytesIO()
+                rgb_img = img.convert("RGB")
+                rgb_img.save(buf, format="JPEG", quality=82, optimize=True)
+                return buf.getvalue(), "image/jpeg"
+    except Exception:
+        return None
+
+
 class ProjectManager:
     """Manages ComfyUI project directories inside the output directory."""
 
@@ -189,19 +263,25 @@ class ProjectManager:
     def _config_path(self, project_dir: Path) -> Path:
         return project_dir / CONFIG_FILENAME
 
-    def _read_config(self, project_dir: Path, expected_name: str | None = None) -> dict[str, Any]:
+    def _read_raw_config(self, project_dir: Path) -> dict[str, Any]:
         config_path = self._config_path(project_dir)
         if not config_path.is_file():
             raise ProjectNotFoundError(f"未找到项目配置文件：{project_dir.name}")
         try:
-            with config_path.open("r", encoding="utf-8") as fh:
-                data = json.load(fh)
+            raw_text = config_path.read_text(encoding="utf-8")
+            if not raw_text.strip():
+                return {}
+            data = json.loads(raw_text)
         except json.JSONDecodeError as exc:
             raise ProjectManagerError(f"项目配置文件格式错误：{exc}", status=500) from exc
 
         if not isinstance(data, dict):
             raise ProjectManagerError("项目配置文件内容无效", status=500)
+        return data
 
+    def _normalize_config(
+        self, data: dict[str, Any], project_dir: Path, expected_name: str | None = None
+    ) -> dict[str, Any]:
         now = _now_iso()
         return {
             "name": expected_name or str(data.get("name") or project_dir.name),
@@ -211,6 +291,10 @@ class ProjectManager:
             "created_at": str(data.get("created_at") or now),
             "updated_at": str(data.get("updated_at") or now),
         }
+
+    def _read_config(self, project_dir: Path, expected_name: str | None = None) -> dict[str, Any]:
+        data = self._read_raw_config(project_dir)
+        return self._normalize_config(data, project_dir, expected_name=expected_name)
 
     def _write_config(self, project_dir: Path, data: dict[str, Any]) -> None:
         config_path = self._config_path(project_dir)
@@ -228,12 +312,27 @@ class ProjectManager:
             extras.append(entry.name + ("/" if entry.is_dir() else ""))
         return extras
 
+    def _iter_image_files(self, project_dir: Path) -> list[tuple[Path, str]]:
+        """Recursively collect safe image files within project_dir."""
+        root = project_dir.resolve()
+        results: list[tuple[Path, str]] = []
+        for entry in project_dir.rglob("*"):
+            if not entry.is_file():
+                continue
+            if entry.suffix.lower() not in IMAGE_EXTENSIONS:
+                continue
+            try:
+                resolved = entry.resolve()
+                if not resolved.is_relative_to(root):
+                    continue
+                rel = entry.relative_to(project_dir).as_posix()
+            except (OSError, ValueError):
+                continue
+            results.append((entry, rel))
+        return results
+
     def _count_images(self, project_dir: Path) -> int:
-        count = 0
-        for entry in project_dir.iterdir():
-            if entry.is_file() and entry.suffix.lower() in IMAGE_EXTENSIONS:
-                count += 1
-        return count
+        return len(self._iter_image_files(project_dir))
 
     def create_project(
         self,
@@ -309,23 +408,27 @@ class ProjectManager:
         positive_prompt: str | None = None,
         negative_prompt: str | None = None,
     ) -> dict[str, Any]:
-        """Update editable fields of project.json."""
+        """Update editable fields of project.json while preserving any extra keys."""
         safe_name, project_dir = self._project_dir(name)
         if not project_dir.is_dir():
             raise ProjectNotFoundError(f"项目 '{safe_name}' 不存在")
 
-        config = self._read_config(project_dir, expected_name=safe_name)
-        if description is not None:
-            config["description"] = str(description)
-        if positive_prompt is not None:
-            config["positive_prompt"] = str(positive_prompt)
-        if negative_prompt is not None:
-            config["negative_prompt"] = str(negative_prompt)
-        config["updated_at"] = _now_iso()
+        raw_config = self._read_raw_config(project_dir)
+        normalized = self._normalize_config(raw_config, project_dir, expected_name=safe_name)
+        merged = {**raw_config, **normalized}
 
-        self._write_config(project_dir, config)
+        if description is not None:
+            merged["description"] = str(description)
+        if positive_prompt is not None:
+            merged["positive_prompt"] = str(positive_prompt)
+        if negative_prompt is not None:
+            merged["negative_prompt"] = str(negative_prompt)
+        merged["updated_at"] = _now_iso()
+
+        self._write_config(project_dir, merged)
+        view = self._normalize_config(merged, project_dir, expected_name=safe_name)
         return {
-            **config,
+            **view,
             "image_count": self._count_images(project_dir),
             "output_dir": str(project_dir),
         }
@@ -352,7 +455,7 @@ class ProjectManager:
         }
 
     def copy_project(self, source_name: str, new_name: str) -> dict[str, Any]:
-        """Copy project config (description, positive/negative prompts) without images."""
+        """Copy project config (prompts, description, extra fields) without copying images."""
         src_name, src_dir = self._project_dir(source_name)
         if not src_dir.is_dir():
             raise ProjectNotFoundError(f"源项目 '{src_name}' 不存在")
@@ -361,72 +464,80 @@ class ProjectManager:
         if dst_dir.exists():
             raise ProjectExistsError(f"目标项目 '{dst_name}' 已存在")
 
-        src_config = self._read_config(src_dir, expected_name=src_name)
+        raw_src = self._read_raw_config(src_dir)
+        norm_src = self._normalize_config(raw_src, src_dir, expected_name=src_name)
+
         self.ensure_output_dir()
         dst_dir.mkdir(parents=False, exist_ok=False)
 
         now = _now_iso()
         new_config = {
+            **raw_src,
             "name": dst_name,
-            "description": src_config["description"],
-            "positive_prompt": src_config["positive_prompt"],
-            "negative_prompt": src_config["negative_prompt"],
+            "description": norm_src["description"],
+            "positive_prompt": norm_src["positive_prompt"],
+            "negative_prompt": norm_src["negative_prompt"],
             "created_at": now,
             "updated_at": now,
         }
         self._write_config(dst_dir, new_config)
-        return {**new_config, "image_count": 0, "output_dir": str(dst_dir)}
+        view = self._normalize_config(new_config, dst_dir, expected_name=dst_name)
+        return {**view, "image_count": 0, "output_dir": str(dst_dir)}
 
     def list_images(self, name: str) -> list[dict[str, Any]]:
-        """List image files in a project directory sorted newest-first."""
+        """List image files recursively in a project directory sorted newest-first."""
         safe_name, project_dir = self._project_dir(name)
         if not project_dir.is_dir():
             raise ProjectNotFoundError(f"项目 '{safe_name}' 不存在")
 
         images: list[dict[str, Any]] = []
-        for entry in project_dir.iterdir():
-            if not entry.is_file() or entry.suffix.lower() not in IMAGE_EXTENSIONS:
+        for entry, rel_path in self._iter_image_files(project_dir):
+            try:
+                stat = entry.stat()
+            except OSError:
                 continue
-            stat = entry.stat()
             images.append(
                 {
-                    "filename": entry.name,
+                    "filename": rel_path,
+                    "relative_path": rel_path,
+                    "basename": entry.name,
                     "size": stat.st_size,
                     "modified_at": datetime.fromtimestamp(
                         stat.st_mtime, tz=timezone.utc
                     ).isoformat(),
-                    "mtime": stat.st_mtime,
+                    "mtime_ms": int(stat.st_mtime * 1000),
+                    "_mtime": stat.st_mtime,
                 }
             )
 
-        images.sort(key=lambda item: item["mtime"], reverse=True)
+        images.sort(key=lambda item: item["_mtime"], reverse=True)
         for item in images:
-            item.pop("mtime", None)
+            item.pop("_mtime", None)
         return images
 
     def resolve_image_path(self, name: str, filename: str) -> tuple[Path, str]:
-        """Safely resolve an image file inside a project directory and return (path, content_type)."""
+        """Safely resolve an image file (root or subdir) inside a project directory."""
         safe_name, project_dir = self._project_dir(name)
         if not project_dir.is_dir():
             raise ProjectNotFoundError(f"项目 '{safe_name}' 不存在")
 
-        safe_file = validate_filename(filename)
-        candidate = (project_dir / safe_file).resolve()
+        safe_rel = validate_relative_image_path(filename)
+        candidate = (project_dir / safe_rel).resolve()
 
-        if candidate.parent != project_dir:
+        if candidate == project_dir or not candidate.is_relative_to(project_dir):
             raise ValidationError("非法图片路径")
 
         if candidate.suffix.lower() not in IMAGE_EXTENSIONS:
             raise ValidationError("不支持的图片格式")
 
         if not candidate.is_file():
-            raise ProjectNotFoundError(f"图片文件不存在：{safe_file}")
+            raise ProjectNotFoundError(f"图片文件不存在：{safe_rel}")
 
         content_type, _ = mimetypes.guess_type(candidate.name)
         return candidate, content_type or "application/octet-stream"
 
     def open_directory(self, name: str) -> dict[str, Any]:
-        """Open a project directory in the host OS file explorer."""
+        """Open a project directory in the host OS file explorer (Windows, macOS, WSL, Linux)."""
         safe_name, project_dir = self._project_dir(name)
         if not project_dir.is_dir():
             raise ProjectNotFoundError(f"项目 '{safe_name}' 不存在")
@@ -441,9 +552,28 @@ class ProjectManager:
                     stdout=subprocess.DEVNULL,
                     stderr=subprocess.DEVNULL,
                 )
-            else:
+            elif _is_wsl():
+                wslpath_bin = shutil.which("wslpath")
+                explorer_bin = shutil.which("explorer.exe")
+                if not wslpath_bin or not explorer_bin:
+                    raise RuntimeError("未检测到 wslpath 或 explorer.exe")
+                win_path = subprocess.check_output(
+                    [wslpath_bin, "-w", path_str],
+                    text=True,
+                ).strip()
                 subprocess.Popen(
-                    ["xdg-open", path_str],
+                    [explorer_bin, win_path],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+            else:
+                if not (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")):
+                    raise RuntimeError("当前无桌面图形会话 (DISPLAY/WAYLAND_DISPLAY 未设置)")
+                xdg_open = shutil.which("xdg-open")
+                if not xdg_open:
+                    raise FileNotFoundError("未找到 xdg-open 命令")
+                subprocess.Popen(
+                    [xdg_open, path_str],
                     stdout=subprocess.DEVNULL,
                     stderr=subprocess.DEVNULL,
                 )
