@@ -1,0 +1,16 @@
+[project]
+name = "comfyui-projectmanager"
+description = "ComfyUI 项目管理自定义节点：项目创建/列表/复制/删除、正负面提示词保存与输出、图片缩略图预览、打开目录及自动拦截输出存储目录。"
+version = "1.0.0"
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.10"
+dependencies = []
+
+[project.urls]
+Repository = "https://github.com/meilonme/ComfyUI-ProjectManager"
+
+[tool.comfy]
+PublisherId = "meilonme"
+DisplayName = "ComfyUI Project Manager (项目管理)"
+Icon = ""
